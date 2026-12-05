@@ -7,3 +7,8 @@
 
 @load local
 @load policy/tuning/json-logs.zeek
+
+# Do not send file hashes to Team Cymru's malware hash registry by default.
+# This is an external DNS lookup; opt in with a site-specific redef when
+# privacy/compliance approval exists and outbound DNS is explicitly allowed.
+redef TeamCymruMalwareHashRegistry::match_file_types = /a^/;
