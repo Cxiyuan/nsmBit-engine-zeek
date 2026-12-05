@@ -9,6 +9,9 @@
 # Explicitly load the base HTTP analyzer so HTTP::Info (and the http_header
 # event used below) is defined even if the stock local.zeek policy changes.
 @load base/protocols/http
+# Ensure the WebSocket analyzer (and the websocket_frame event used for
+# ws_frame_count) is active even if the stock init-default set changes.
+@load base/protocols/websocket
 # File analysis framework: Files::Info and Files::add_analyzer. The entropy
 # analyzer itself is a built-in file analyzer (Files::ANALYZER_ENTROPY), no
 # entropy policy needs to be loaded.
@@ -1005,3 +1008,59 @@ event file_entropy(f: fa_file, ent: entropy_test_result) &priority=0
         return;
     f$info$entropy = ent$entropy;
     }
+
+# Phase 3: tunnel/session context in conn.log, plus TLS SNI mapping.
+#
+# Conn::Info is additive: both fields are &log &optional and are emitted only
+# when the connection actually observed WebSocket frames or conn_weird events.
+# Connections without them do not log a misleading 0 or empty set.
+redef record Conn::Info += {
+    # Total number of WebSocket frames in both directions (no payload parsing).
+    ws_frame_count: count &log &optional;
+    # Deduplicated names of conn_weird events observed on this connection.
+    weird_names:    set[string] &log &optional;
+};
+
+# Keyed by connection UID. Entries are removed when conn.log is written.
+global ws_frame_counts: table[string] of count;
+global conn_weird_names: table[string] of set[string];
+
+event websocket_frame(c: connection, is_orig: bool, fin: bool, rsv: count,
+                      opcode: count, payload_len: count) &priority=0
+    {
+    if ( c$uid in ws_frame_counts )
+        ws_frame_counts[c$uid] += 1;
+    else
+        ws_frame_counts[c$uid] = 1;
+    }
+
+event conn_weird(name: string, c: connection, addl: string, source: string) &priority=0
+    {
+    if ( c$uid !in conn_weird_names )
+        conn_weird_names[c$uid] = set();
+    add conn_weird_names[c$uid][name];
+    }
+
+# base/protocols/conn/main.zeek calls set_conn at priority 5 and Log::write at
+# priority -5; priority 0 runs between them, so these fields reach the conn.log
+# row. If the stock priorities change, adjust this handler accordingly.
+event connection_state_remove(c: connection) &priority=0
+    {
+    if ( c$uid in ws_frame_counts )
+        {
+        c$conn$ws_frame_count = ws_frame_counts[c$uid];
+        delete ws_frame_counts[c$uid];
+        }
+    if ( c$uid in conn_weird_names )
+        {
+        c$conn$weird_names = conn_weird_names[c$uid];
+        delete conn_weird_names[c$uid];
+        }
+    }
+
+# TLS SNI: no new field is added. Zeek's native ssl.log server_name is the SNI
+# (SSL::Info$server_name, populated from the first ssl_extension_server_name),
+# so downstream uses ssl.log.server_name as tls_sni. JA4 fingerprinting is
+# deferred pending legal review and is not implemented here. conn_weird only
+# covers active connections; expired_conn_weird fires after conn.log is written
+# and is therefore not included in weird_names.
