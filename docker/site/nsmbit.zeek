@@ -37,10 +37,10 @@ event zeek_init() &priority=-100000
     Log::disable_stream(Notice::ALARM_LOG);
     }
 
-# Close the unconditional email path in Notice::notice: even if a custom
-# action or a pre-populated email_dest is present, no mail is sent.
-hook Notice::notice(n: Notice::Info) &priority=100000
+# Clear all email destinations after the priority-0 hooks (base email action,
+# email_admin/page) have populated them, and before the priority -5 send hook.
+# Assigning a fresh set avoids modifying the set while iterating over it.
+hook Notice::notice(n: Notice::Info) &priority=-4
     {
-    for ( dest in n$email_dest )
-        delete n$email_dest[dest];
+    n$email_dest = set();
     }
