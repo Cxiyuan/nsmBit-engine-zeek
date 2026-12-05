@@ -32,6 +32,16 @@ section() {
     printf '\n=== %s ===\n' "$*"
 }
 
+# Count data lines in a Zeek log: non-empty lines that are not TSV comments.
+count_log_data_lines() {
+    local log_file="$1"
+    if [ ! -f "$log_file" ]; then
+        printf '0\n'
+        return 0
+    fi
+    awk 'NF && $0 !~ /^#/ { count++ } END { print count + 0 }' "$log_file"
+}
+
 tmpdir="$(mktemp -d)"
 cleanup() {
     rm -rf "$tmpdir"
@@ -174,7 +184,97 @@ if ! mhr_line="$(docker run --rm --entrypoint /bin/sh "$IMAGE_REF" -c \
 fi
 printf '%s\n' "$mhr_line"
 
-# 7. Print the evidence needed to review this run from the CI log.
+# 7. Notice suppression: a synthetic notice must be captured under the stock
+#    local policy (control) and must produce no output at all under the nsmbit
+#    policy. The control proves the synthetic notice is real; the suppression
+#    assertions only mean something because the control can capture it.
+notice_msg="nsmbit notice suppression test"
+control_dir="$REPO_ROOT/tests/out-control"
+suppressed_dir="$REPO_ROOT/tests/out-suppressed"
+
+section "Notice control: synthetic notice is captured with the stock local policy"
+rm -rf "$control_dir"
+mkdir -p "$control_dir"
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$control_dir:/usr/local/zeek/logs" \
+    "$IMAGE_REF" -r /fixtures/minimal.pcap local /fixtures/raise-notice.zeek \
+    >"$tmpdir/notice-control.out" 2>"$tmpdir/notice-control.err"; then
+    :
+else
+    control_rc=$?
+    cat "$tmpdir/notice-control.out" "$tmpdir/notice-control.err" >&2
+    fail "notice control run (stock local policy) exited with code ${control_rc}"
+fi
+cat "$tmpdir/notice-control.out" "$tmpdir/notice-control.err"
+
+control_notice_log="$control_dir/notice.log"
+if [ ! -f "$control_notice_log" ]; then
+    ls -la "$control_dir" >&2
+    fail "control run did not create notice.log; the synthetic notice was not captured"
+fi
+if ! grep -Fq "$notice_msg" "$control_notice_log"; then
+    cat "$control_notice_log" >&2
+    fail "control notice.log does not contain the synthetic notice message"
+fi
+grep -F "$notice_msg" "$control_notice_log"
+
+section "Notice suppression: nsmbit policy produces no notice output"
+rm -rf "$suppressed_dir"
+mkdir -p "$suppressed_dir"
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$suppressed_dir:/usr/local/zeek/logs" \
+    "$IMAGE_REF" -r /fixtures/minimal.pcap nsmbit /fixtures/raise-notice.zeek \
+    >"$tmpdir/notice-suppressed.out" 2>"$tmpdir/notice-suppressed.err"; then
+    :
+else
+    suppressed_rc=$?
+    cat "$tmpdir/notice-suppressed.out" "$tmpdir/notice-suppressed.err" >&2
+    fail "notice suppression run (nsmbit policy) exited with code ${suppressed_rc}"
+fi
+cat "$tmpdir/notice-suppressed.out" "$tmpdir/notice-suppressed.err"
+
+for log_name in notice.log notice_alarm.log; do
+    log_path="$suppressed_dir/$log_name"
+    data_lines="$(count_log_data_lines "$log_path")"
+    if [ "$data_lines" -ne 0 ]; then
+        cat "$log_path" >&2
+        fail "${log_name} contains ${data_lines} data line(s) under the nsmbit policy"
+    fi
+    if [ -f "$log_path" ]; then
+        printf '%s exists but has no data lines\n' "$log_name"
+    else
+        printf '%s does not exist\n' "$log_name"
+    fi
+done
+
+if leak_files="$(grep -r -F -l -- "$notice_msg" "$suppressed_dir")"; then
+    printf 'synthetic notice message leaked into:\n%s\n' "$leak_files" >&2
+    fail "the synthetic notice message leaked into a log under the nsmbit policy"
+else
+    leak_rc=$?
+fi
+[ "$leak_rc" -eq 1 ] \
+    || fail "directory-wide grep for the notice message failed with exit code ${leak_rc}"
+
+suppressed_conn_log="$suppressed_dir/conn.log"
+if [ ! -f "$suppressed_conn_log" ]; then
+    ls -la "$suppressed_dir" >&2
+    fail "nsmbit run with the synthetic notice did not create conn.log"
+fi
+[ -s "$suppressed_conn_log" ] || fail "suppressed-run conn.log is empty"
+suppressed_first_line="$(awk 'NF { print; exit }' "$suppressed_conn_log")"
+[ -n "$suppressed_first_line" ] || fail "suppressed-run conn.log has no non-empty lines"
+if [[ "$suppressed_first_line" != "{"* ]]; then
+    printf '%s\n' "$suppressed_first_line" >&2
+    fail "suppressed-run conn.log is not JSON: first non-empty line does not start with '{'"
+fi
+if ! python3 tests/check_conn_log.py "$suppressed_conn_log"; then
+    fail "suppressed-run conn.log is not the expected JSON connection record"
+fi
+
+# 9. Print the evidence needed to review this run from the CI log.
 section "Evidence"
 docker image ls "$IMAGE"
 printf 'image ID (both tags): %s\n' "$version_id"
@@ -183,6 +283,12 @@ printf 'zeek -v: %s\n' "$version_output"
 printf 'no-argument exit code: %s\n' "$noargs_rc"
 printf 'stock local.zeek sha256: %s\n' "$local_hash"
 printf 'MHR redef: %s\n' "$mhr_line"
+printf 'notice control notice.log match:\n'
+grep -F "$notice_msg" "$control_notice_log"
+printf 'suppressed notice.log data lines: %s\n' "$(count_log_data_lines "$suppressed_dir/notice.log")"
+printf 'suppressed notice_alarm.log data lines: %s\n' "$(count_log_data_lines "$suppressed_dir/notice_alarm.log")"
+printf 'suppressed conn.log contents:\n'
+cat "$suppressed_conn_log"
 printf 'loaded scripts of interest:\n'
 grep -F \
     -e "${SITE_DIR}/local.zeek" \

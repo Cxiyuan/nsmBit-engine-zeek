@@ -1,3 +1,5 @@
 # Generated during CI smoke tests; never commit these.
 out/
+out-control/
+out-suppressed/
 fixtures/minimal.pcap
