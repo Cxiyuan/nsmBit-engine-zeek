@@ -73,6 +73,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import boto3
 import urllib3
@@ -238,7 +239,12 @@ def sha256_file(path: str) -> str:
 
 
 def safe_extract_path(extract_dir: str, extracted: str) -> str:
-    """Resolve files.log.extracted and refuse paths outside EXTRACT_DIR."""
+    """Resolve files.log.extracted and refuse anything outside EXTRACT_DIR.
+
+    realpath resolves symlinks, so a symlink whose target escapes the extract
+    root is rejected by the commonpath check. Absolute paths and NUL bytes are
+    rejected up front.
+    """
     if not extracted or extracted.startswith("/") or "\x00" in extracted:
         raise ValueError("extracted path is empty or absolute")
     root = os.path.realpath(extract_dir)
@@ -249,9 +255,29 @@ def safe_extract_path(extract_dir: str, extracted: str) -> str:
 
 
 def as_count(value: Any) -> int:
+    """Return an int count, or 0 for missing/float/string/bool values.
+
+    files.log counts are normally ints. Unexpected encodings fall back to 0 so
+    a malformed record does not crash the uploader; callers then rely on the
+    host file size / sha256 checks.
+    """
     if isinstance(value, bool) or not isinstance(value, int):
         return 0
     return value
+
+
+def redact_endpoint(endpoint: str) -> str:
+    """Return endpoint without userinfo so credentials never appear in logs."""
+    parts = urlsplit(endpoint)
+    if not (parts.username or parts.password):
+        return endpoint
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = "***@" + host
+    if parts.port is not None:
+        netloc += f":{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 class Uploader:
@@ -266,7 +292,7 @@ class Uploader:
         self.uploaded: set[str] = set()
         self.rejected: set[str] = set()
         self.pending: dict[str, PendingUpload] = {}
-        self.rotated_done: set[str] = set()
+        self.rotated_done: dict[str, tuple[int, int, int]] = {}
         self.current_offset = 0
         self.current_inode: int | None = None
         self.current_buf = b""
@@ -610,10 +636,17 @@ class Uploader:
             return
         pattern = os.path.join(self.cfg.log_dir, "files.log.*")
         for path in sorted(glob.glob(pattern)):
-            if path in self.rotated_done:
-                continue
             if not os.path.isfile(path):
                 continue
+            try:
+                before = os.stat(path)
+            except OSError as exc:
+                LOG.warning("cannot stat rotated log %s: %s", path, exc)
+                continue
+            signature = (before.st_ino, before.st_mtime_ns, before.st_size)
+            if self.rotated_done.get(path) == signature:
+                continue
+
             LOG.info("scanning rotated log %s", path)
             try:
                 if path.endswith(".gz"):
@@ -622,10 +655,24 @@ class Uploader:
                 else:
                     with open(path, "rb") as handle:
                         self._consume_handle(handle)
-            except OSError as exc:
+            except (OSError, EOFError) as exc:
+                # A truncated gzip or a file that disappeared must not be
+                # marked done; the next scan retries it.
                 LOG.warning("cannot read rotated log %s: %s", path, exc)
                 continue
-            self.rotated_done.add(path)
+
+            try:
+                after = os.stat(path)
+            except OSError as exc:
+                LOG.warning("cannot re-stat rotated log %s: %s", path, exc)
+                continue
+            after_signature = (after.st_ino, after.st_mtime_ns, after.st_size)
+            if after_signature != signature:
+                # The file changed while we read it (e.g. same-name rotation).
+                # Do not mark it done; rescan from the start next poll.
+                LOG.info("rotated log %s changed during scan; will rescan", path)
+                continue
+            self.rotated_done[path] = signature
 
     def startup_scan(self) -> None:
         self.scan_rotated()
@@ -648,7 +695,7 @@ class Uploader:
         LOG.info(
             "uploader running: endpoint=%s bucket=%s prefix=%s log_dir=%s "
             "extract_dir=%s state_dir=%s",
-            self.cfg.endpoint,
+            redact_endpoint(self.cfg.endpoint),
             self.cfg.bucket,
             self.cfg.prefix,
             self.cfg.log_dir,
