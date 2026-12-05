@@ -128,10 +128,13 @@ def main(argv: list[str]) -> int:
             f"{EXPECTED_REQUEST_VERSION!r} (request line; the response is HTTP/1.1), "
             f"got {version_record.get('raw_http_version')!r}"
         )
-    if version_record.get("version") != EXPECTED_REQUEST_VERSION:
+    # Zeek's stock http.log version field follows the response version once a
+    # response is seen. Asserting it stays "1.1" proves raw_http_version really
+    # came from the request line rather than from the response.
+    if version_record.get("version") != "1.1":
         return fail(
-            f"{path}:{version_lineno}: stock version field expected "
-            f"{EXPECTED_REQUEST_VERSION!r}, got {version_record.get('version')!r}"
+            f"{path}:{version_lineno}: stock version field expected '1.1' "
+            f"(response version), got {version_record.get('version')!r}"
         )
 
     print(
@@ -146,7 +149,7 @@ def main(argv: list[str]) -> int:
     print(
         f"http.log request version OK: {path}:{version_lineno}: "
         f"raw_http_version={version_record['raw_http_version']!r} "
-        f"(response was HTTP/1.1)"
+        f"while stock version={version_record['version']!r} (response)"
     )
     return 0
 
