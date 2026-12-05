@@ -106,6 +106,16 @@ def main(argv: list[str]) -> int:
         return 1
     sni_lineno, sni_record = sni
     no_sni_lineno, no_sni_record = no_sni
+    if sni_record.get("id.resp_p") != 443:
+        return fail(
+            f"{ssl_path}:{sni_lineno}: TLS SNI connection must use port 443, "
+            f"got id.resp_p={sni_record.get('id.resp_p')!r}"
+        )
+    if no_sni_record.get("id.resp_p") != 443:
+        return fail(
+            f"{ssl_path}:{no_sni_lineno}: TLS no-SNI connection must use port 443, "
+            f"got id.resp_p={no_sni_record.get('id.resp_p')!r}"
+        )
     if sni_record.get("server_name") != "example.test":
         return fail(
             f"{ssl_path}:{sni_lineno}: server_name expected 'example.test', "

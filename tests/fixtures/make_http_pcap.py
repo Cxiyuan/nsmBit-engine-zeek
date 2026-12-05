@@ -453,52 +453,54 @@ def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, fl
     return ethernet_header + ip_header + tcp_header + payload
 
 
-def client_frame(client_port, seq, ack, flags, payload):
+def client_frame(client_port, seq, ack, flags, payload, server_port=HTTP_PORT):
     return tcp_frame(
-        CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, HTTP_PORT,
+        CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, server_port,
         seq, ack, flags, payload,
     )
 
 
-def server_frame(client_port, seq, ack, flags, payload):
+def server_frame(client_port, seq, ack, flags, payload, server_port=HTTP_PORT):
     return tcp_frame(
-        SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, HTTP_PORT, client_port,
+        SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, server_port, client_port,
         seq, ack, flags, payload,
     )
 
 
-def handshake_frames(client_port, client_isn, server_isn):
+def handshake_frames(client_port, client_isn, server_isn, server_port=HTTP_PORT):
     return [
-        client_frame(client_port, client_isn, 0, FLAG_SYN, b""),
-        server_frame(client_port, server_isn, client_isn + 1, FLAG_SYN | FLAG_ACK, b""),
-        client_frame(client_port, client_isn + 1, server_isn + 1, FLAG_ACK, b""),
+        client_frame(client_port, client_isn, 0, FLAG_SYN, b"", server_port),
+        server_frame(client_port, server_isn, client_isn + 1, FLAG_SYN | FLAG_ACK, b"", server_port),
+        client_frame(client_port, client_isn + 1, server_isn + 1, FLAG_ACK, b"", server_port),
     ]
 
 
-def teardown_frames(client_port, client_seq, server_seq):
+def teardown_frames(client_port, client_seq, server_seq, server_port=HTTP_PORT):
     return [
-        client_frame(client_port, client_seq, server_seq, FLAG_FIN | FLAG_ACK, b""),
-        server_frame(client_port, server_seq, client_seq + 1, FLAG_ACK, b""),
-        server_frame(client_port, server_seq, client_seq + 1, FLAG_FIN | FLAG_ACK, b""),
-        client_frame(client_port, client_seq + 1, server_seq + 1, FLAG_ACK, b""),
+        client_frame(client_port, client_seq, server_seq, FLAG_FIN | FLAG_ACK, b"", server_port),
+        server_frame(client_port, server_seq, client_seq + 1, FLAG_ACK, b"", server_port),
+        server_frame(client_port, server_seq, client_seq + 1, FLAG_FIN | FLAG_ACK, b"", server_port),
+        client_frame(client_port, client_seq + 1, server_seq + 1, FLAG_ACK, b"", server_port),
     ]
 
 
-def connection_frames(client_port, client_isn, server_isn, request, response):
+def connection_frames(client_port, client_isn, server_isn, request, response,
+                      server_port=HTTP_PORT):
     client_next = client_isn + 1
     server_next = server_isn + 1
     return (
-        handshake_frames(client_port, client_isn, server_isn)
+        handshake_frames(client_port, client_isn, server_isn, server_port)
         + [
-            client_frame(client_port, client_next, server_next, FLAG_PSH | FLAG_ACK, request),
-            server_frame(client_port, server_next, client_next + len(request), FLAG_ACK, b""),
-            server_frame(client_port, server_next, client_next + len(request), FLAG_PSH | FLAG_ACK, response),
-            client_frame(client_port, client_next + len(request), server_next + len(response), FLAG_ACK, b""),
+            client_frame(client_port, client_next, server_next, FLAG_PSH | FLAG_ACK, request, server_port),
+            server_frame(client_port, server_next, client_next + len(request), FLAG_ACK, b"", server_port),
+            server_frame(client_port, server_next, client_next + len(request), FLAG_PSH | FLAG_ACK, response, server_port),
+            client_frame(client_port, client_next + len(request), server_next + len(response), FLAG_ACK, b"", server_port),
         ]
         + teardown_frames(
             client_port,
             client_next + len(request),
             server_next + len(response),
+            server_port,
         )
     )
 
@@ -647,9 +649,11 @@ def build_pcap() -> tuple[bytes, int, int]:
         ),
         (connection_frames(40005, 6000, 15000, VERSION_REQUEST, RESPONSE), NORMAL_DELTAS_US, 1),
         (websocket_frames(40200, 70000, 80000), [0] + [1000] * 16, 1),
-        (connection_frames(40300, 80000, 90000, TLS_SNI_REQUEST, TLS_RESPONSE),
+        (connection_frames(40300, 80000, 90000, TLS_SNI_REQUEST, TLS_RESPONSE,
+                           server_port=443),
          NORMAL_DELTAS_US, 0),
-        (connection_frames(40301, 81000, 91000, TLS_NO_SNI_REQUEST, TLS_RESPONSE),
+        (connection_frames(40301, 81000, 91000, TLS_NO_SNI_REQUEST, TLS_RESPONSE,
+                           server_port=443),
          NORMAL_DELTAS_US, 0),
         (connection_frames(40400, 82000, 92000, WEIRD_REQUEST, RESPONSE),
          NORMAL_DELTAS_US, 1),
