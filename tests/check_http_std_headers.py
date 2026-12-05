@@ -105,12 +105,14 @@ def main(argv: list[str]) -> int:
         "req_sec_fetch_site": "same-origin",
         "cookie": "session=alpha",
         "authorization": "Auth-Scheme alpha-value",
+        "req_proxy_authorization": "Basic proxy-secret",
     }):
         return 1
     expected_req_extras = [
         "X-Test-Request: x-value",
         "X-Company-Trace: company-123",
         "X-Custom-Multi: one, two",
+        "X-Api-Key: api-key-secret",
     ]
     if form_record.get("req_extra_headers") != expected_req_extras:
         return fail(

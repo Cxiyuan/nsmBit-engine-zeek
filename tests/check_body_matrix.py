@@ -205,10 +205,37 @@ def check_http_side(path: str, lineno: int, record: dict, case: dict,
                 f"multipart fixture, got {orig_fuids!r}"
             )
             return False
-        if record.get("req_body_fuid") != orig_fuids[0]:
+        if record.get("req_body_fuids") != orig_fuids:
             fail(
-                f"{path}:{lineno}: req_body_fuid must be orig_fuids[0], "
-                f"got {record.get('req_body_fuid')!r} vs {orig_fuids[0]!r}"
+                f"{path}:{lineno}: req_body_fuids must align with orig_fuids, "
+                f"got {record.get('req_body_fuids')!r}"
+            )
+            return False
+        expected_paths = [minio_path(bucket, prefix, fuid) for fuid in orig_fuids]
+        if record.get("req_body_minio_paths") != expected_paths:
+            fail(
+                f"{path}:{lineno}: req_body_minio_paths must align with each fuid, "
+                f"got {record.get('req_body_minio_paths')!r}"
+            )
+            return False
+        if "req_body_fuid" in record and record["req_body_fuid"] not in orig_fuids:
+            fail(
+                f"{path}:{lineno}: req_body_fuid must be absent or one of the "
+                f"multipart fuids, got {record['req_body_fuid']!r}"
+            )
+            return False
+        resp_fuids = record.get("resp_fuids")
+        if record.get("resp_body_fuids") != resp_fuids:
+            fail(
+                f"{path}:{lineno}: resp_body_fuids must align with resp_fuids, "
+                f"got {record.get('resp_body_fuids')!r}"
+            )
+            return False
+        expected_resp_paths = [minio_path(bucket, prefix, fuid) for fuid in resp_fuids]
+        if record.get("resp_body_minio_paths") != expected_resp_paths:
+            fail(
+                f"{path}:{lineno}: resp_body_minio_paths must align with each fuid, "
+                f"got {record.get('resp_body_minio_paths')!r}"
             )
             return False
 
@@ -261,6 +288,15 @@ def check_extracted(prefix: str, files_path: str, files_records, fuid: str,
         fail(
             f"{files_path}:{lineno}: extracted_size expected {len(expected)}, "
             f"got {record.get('extracted_size')!r}"
+        )
+        return False
+    if record.get("source") != "HTTP":
+        fail(f"{files_path}:{lineno}: source expected 'HTTP', got {record.get('source')!r}")
+        return False
+    if "extracted_size" in record:
+        fail(
+            f"{files_path}:{lineno}: complete extraction must not carry extracted_size "
+            f"(stock sets it only on cutoff), got {record['extracted_size']!r}"
         )
         return False
     if record.get("extracted_cutoff") is not False:
@@ -330,12 +366,6 @@ def check_multipart(http_path: str, files_path: str, files_records, lineno: int,
     if not isinstance(orig_fuids, list) or len(orig_fuids) != 21:
         fail(f"{http_path}:{lineno}: orig_fuids expected 21 part fuids, got {orig_fuids!r}")
         return False
-    if record.get("req_body_fuid") != orig_fuids[0]:
-        fail(
-            f"{http_path}:{lineno}: req_body_fuid must be orig_fuids[0], "
-            f"got {record.get('req_body_fuid')!r} vs {orig_fuids[0]!r}"
-        )
-        return False
 
     expected_hashes = {
         hashlib.sha256(value).hexdigest() for value in make_http_pcap.MULTIPART_PART_VALUES
@@ -372,6 +402,23 @@ def check_multipart(http_path: str, files_path: str, files_records, lineno: int,
             fail(
                 f"{files_path}:{files_lineno}: part total_bytes expected {len(data)}, "
                 f"got {part_total_bytes!r}"
+            )
+            return False
+        if files_record.get("source") != "HTTP":
+            fail(
+                f"{files_path}:{files_lineno}: multipart part source expected 'HTTP', "
+                f"got {files_record.get('source')!r}"
+            )
+            return False
+        expected_entropy = shannon_entropy(data)
+        actual_entropy = files_record.get("entropy")
+        if isinstance(actual_entropy, bool) or not isinstance(actual_entropy, (int, float)):
+            fail(f"{files_path}:{files_lineno}: multipart part entropy must be numeric")
+            return False
+        if abs(float(actual_entropy) - expected_entropy) > ENTROPY_TOLERANCE:
+            fail(
+                f"{files_path}:{files_lineno}: multipart part entropy expected "
+                f"{expected_entropy!r}, got {actual_entropy!r}"
             )
             return False
         expected_sha256 = hashlib.sha256(data).hexdigest()

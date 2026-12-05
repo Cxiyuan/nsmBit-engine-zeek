@@ -324,6 +324,8 @@ BODY_CASES = [
                   "X-Custom-Multi: two",
                   "Cookie: session=alpha",
                   "Authorization: Auth-Scheme alpha-value",
+                  "Proxy-Authorization: Basic proxy-secret",
+                  "X-Api-Key: api-key-secret",
               ],
               response_extra_headers=[
                   "Server: nsmbit-test",

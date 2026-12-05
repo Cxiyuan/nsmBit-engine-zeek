@@ -528,13 +528,39 @@ if ! python3 tests/check_body_modes.py noheaders \
     fail "capture_sensitive_http=F semantics failed"
 fi
 
-run_body_case none /fixtures/disable_body_extract.zeek /fixtures/disable_sensitive_headers.zeek
+run_body_case noextras /fixtures/disable_extra_headers.zeek
+assert_json_log "$BODY_LOGS/http.log"
+assert_json_log "$BODY_LOGS/files.log"
+if ! python3 tests/check_body_modes.py noextras \
+    "$BODY_LOGS/http.log" "$BODY_LOGS/files.log" "$BODY_EXTRACT"; then
+    fail "capture_extra_headers=F semantics failed"
+fi
+
+run_body_case none /fixtures/disable_sensitive_headers.zeek /fixtures/disable_extra_headers.zeek
 assert_json_log "$BODY_LOGS/http.log"
 assert_json_log "$BODY_LOGS/files.log"
 if ! python3 tests/check_body_modes.py none \
     "$BODY_LOGS/http.log" "$BODY_LOGS/files.log" "$BODY_EXTRACT"; then
-    fail "both body and header capture disabled semantics failed"
+    fail "sensitive headers and extras both disabled semantics failed"
 fi
+
+section "Invalid body_store_prefix is rejected"
+bad_root="$REPO_ROOT/tests/out-body/badprefix"
+rm -rf "$bad_root"
+mkdir -p "$bad_root/logs" "$bad_root/extract"
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$bad_root/logs:/usr/local/zeek/logs" \
+    -v "$bad_root/extract:/usr/local/zeek/extract_files" \
+    "$IMAGE_REF" -r /fixtures/http.pcap nsmbit /fixtures/bad_prefix.zeek \
+    >"$tmpdir/badprefix.out" 2>"$tmpdir/badprefix.err"; then
+    cat "$tmpdir/badprefix.err" >&2
+    fail "Zeek accepted body_store_prefix without a trailing slash"
+else
+    badprefix_rc=$?
+fi
+cat "$tmpdir/badprefix.out" "$tmpdir/badprefix.err"
+printf 'bad prefix exit code: %s\n' "$badprefix_rc"
 
 section "Body extraction limit cutoff"
 run_body_case limit /fixtures/extract_limit.zeek
