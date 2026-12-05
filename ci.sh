@@ -72,6 +72,16 @@ docker image ls "$IMAGE"
 printf 'image ID (both tags): %s\n' "$version_id"
 printf 'architecture: %s\n' "$arch"
 
+section "Assert image notice-suppression runtime markers"
+notice_label="$(docker image inspect --format '{{index .Config.Labels "org.nsmbit.notice-suppression"}}' "$IMAGE_REF")"
+[ "$notice_label" = "enabled" ] \
+    || fail "image label org.nsmbit.notice-suppression must be 'enabled', got '${notice_label}'"
+image_env="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE_REF")"
+printf '%s\n' "$image_env"
+grep -Fxq "NSMBIT_NOTICE_SUPPRESSION=enabled" <<<"$image_env" \
+    || fail "image env does not contain NSMBIT_NOTICE_SUPPRESSION=enabled"
+printf 'notice-suppression label: %s\n' "$notice_label"
+
 # 3. The image must run Zeek and report exactly the expected version. Token
 #    comparison avoids accidentally accepting "9.0.10" for "9.0.1".
 section "Assert Zeek version output"
@@ -184,15 +194,22 @@ if ! mhr_line="$(docker run --rm --entrypoint /bin/sh "$IMAGE_REF" -c \
 fi
 printf '%s\n' "$mhr_line"
 
-# 7. Notice suppression: a synthetic notice must be captured under the stock
-#    local policy (control) and must produce no output at all under the nsmbit
-#    policy. The control proves the synthetic notice is real; the suppression
-#    assertions only mean something because the control can capture it.
+# 7. Notice suppression: the synthetic notice must be captured for every
+#    action under the stock local policy (log, alarm, email) and must produce
+#    no output at all under the nsmbit policy. The control proves the notice
+#    is real; the suppression assertions only mean something because the
+#    control can produce the same outputs.
+#
+#    Zeek's Notice::email_notice_to() returns early while reading traces, so
+#    email cannot be produced in a -r run. The email control/suppression runs
+#    therefore use a script-only Zeek invocation (no -r/-i), which is the same
+#    mode Zeek's own notice email btest uses. The fixture schedules terminate()
+#    so the script-only run exits despite periodic site-policy timers.
 notice_msg="nsmbit notice suppression test"
 control_dir="$REPO_ROOT/tests/out-control"
 suppressed_dir="$REPO_ROOT/tests/out-suppressed"
 
-section "Notice control: synthetic notice is captured with the stock local policy"
+section "Notice control: log and alarm are captured with the stock local policy"
 rm -rf "$control_dir"
 mkdir -p "$control_dir"
 if docker run --rm \
@@ -219,7 +236,43 @@ if ! grep -Fq "$notice_msg" "$control_notice_log"; then
 fi
 grep -F "$notice_msg" "$control_notice_log"
 
-section "Notice suppression: nsmbit policy produces no notice output"
+control_alarm_log="$control_dir/notice_alarm.log"
+if [ ! -f "$control_alarm_log" ]; then
+    ls -la "$control_dir" >&2
+    fail "control run did not create notice_alarm.log; ACTION_ALARM was not captured"
+fi
+if ! grep -Fq "$notice_msg" "$control_alarm_log"; then
+    cat "$control_alarm_log" >&2
+    fail "control notice_alarm.log does not contain the synthetic notice message"
+fi
+grep -F "$notice_msg" "$control_alarm_log"
+
+section "Notice control: email is sent with the stock local policy"
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$control_dir:/email-out" \
+    "$IMAGE_REF" local /fixtures/raise-notice.zeek \
+    >"$tmpdir/notice-email-control.out" 2>"$tmpdir/notice-email-control.err"; then
+    :
+else
+    email_control_rc=$?
+    cat "$tmpdir/notice-email-control.out" "$tmpdir/notice-email-control.err" >&2
+    fail "email control run (stock local policy) exited with code ${email_control_rc}"
+fi
+cat "$tmpdir/notice-email-control.out" "$tmpdir/notice-email-control.err"
+
+control_email_marker="$control_dir/email-marker"
+if [ ! -f "$control_email_marker" ]; then
+    ls -la "$control_dir" >&2
+    fail "email control run did not invoke the fake sendmail (email-marker absent)"
+fi
+[ -s "$control_email_marker" ] || fail "control email-marker is empty"
+if ! grep -Fq "$notice_msg" "$control_email_marker"; then
+    cat "$control_email_marker" >&2
+    fail "control email-marker does not contain the synthetic notice message"
+fi
+
+section "Notice suppression: nsmbit policy produces no log, alarm, or email output"
 rm -rf "$suppressed_dir"
 mkdir -p "$suppressed_dir"
 if docker run --rm \
@@ -234,6 +287,29 @@ else
     fail "notice suppression run (nsmbit policy) exited with code ${suppressed_rc}"
 fi
 cat "$tmpdir/notice-suppressed.out" "$tmpdir/notice-suppressed.err"
+
+# Script-only run: under the stock policy this mode would send email. Only
+# /email-out is mounted so it cannot overwrite the pcap run's log files.
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$suppressed_dir:/email-out" \
+    "$IMAGE_REF" nsmbit /fixtures/raise-notice.zeek \
+    >"$tmpdir/notice-email-suppressed.out" 2>"$tmpdir/notice-email-suppressed.err"; then
+    :
+else
+    email_suppressed_rc=$?
+    cat "$tmpdir/notice-email-suppressed.out" "$tmpdir/notice-email-suppressed.err" >&2
+    fail "email suppression run (nsmbit policy) exited with code ${email_suppressed_rc}"
+fi
+cat "$tmpdir/notice-email-suppressed.out" "$tmpdir/notice-email-suppressed.err"
+
+suppressed_email_marker="$suppressed_dir/email-marker"
+if [ -e "$suppressed_email_marker" ]; then
+    ls -la "$suppressed_dir" >&2
+    cat "$suppressed_email_marker" >&2
+    fail "nsmbit policy invoked the fake sendmail (email-marker exists)"
+fi
+printf 'email-marker does not exist under the nsmbit policy\n'
 
 for log_name in notice.log notice_alarm.log; do
     log_path="$suppressed_dir/$log_name"
@@ -283,10 +359,18 @@ printf 'zeek -v: %s\n' "$version_output"
 printf 'no-argument exit code: %s\n' "$noargs_rc"
 printf 'stock local.zeek sha256: %s\n' "$local_hash"
 printf 'MHR redef: %s\n' "$mhr_line"
+printf 'notice-suppression label: %s\n' "$notice_label"
+printf 'notice-suppression env:\n'
+grep -Fx "NSMBIT_NOTICE_SUPPRESSION=enabled" <<<"$image_env"
 printf 'notice control notice.log match:\n'
 grep -F "$notice_msg" "$control_notice_log"
+printf 'notice control notice_alarm.log match:\n'
+grep -F "$notice_msg" "$control_alarm_log"
+printf 'notice control email marker:\n'
+cat "$control_email_marker"
 printf 'suppressed notice.log data lines: %s\n' "$(count_log_data_lines "$suppressed_dir/notice.log")"
 printf 'suppressed notice_alarm.log data lines: %s\n' "$(count_log_data_lines "$suppressed_dir/notice_alarm.log")"
+printf 'suppressed email-marker exists: no\n'
 printf 'suppressed conn.log contents:\n'
 cat "$suppressed_conn_log"
 printf 'loaded scripts of interest:\n'
