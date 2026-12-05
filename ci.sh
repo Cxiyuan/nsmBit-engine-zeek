@@ -604,7 +604,33 @@ if ! python3 tests/check_body_matrix.py \
     fail "full HTTP body extraction matrix failed"
 fi
 
-# 12. Print the evidence needed to review this run from the CI log.
+section "Phase 3 WebSocket/weird/TLS context"
+phase3_logs="$REPO_ROOT/tests/out-phase3"
+rm -rf "$phase3_logs"
+mkdir -p "$phase3_logs"
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$phase3_logs:/usr/local/zeek/logs" \
+    "$IMAGE_REF" -r /fixtures/http.pcap nsmbit \
+    >"$tmpdir/phase3.out" 2>"$tmpdir/phase3.err"; then
+    :
+else
+    phase3_rc=$?
+    cat "$tmpdir/phase3.out" "$tmpdir/phase3.err" >&2
+    fail "Phase 3 run exited with code ${phase3_rc}"
+fi
+cat "$tmpdir/phase3.out" "$tmpdir/phase3.err"
+assert_json_log "$phase3_logs/conn.log"
+assert_json_log "$phase3_logs/ssl.log"
+if ! python3 tests/check_phase3.py "$phase3_logs/conn.log" "$phase3_logs/ssl.log"; then
+    fail "Phase 3 WebSocket/weird/TLS assertions failed"
+fi
+printf 'phase3 conn.log selected records:\n'
+grep -E '"id.orig_p":(40200|40300|40301|40400)' "$phase3_logs/conn.log"
+printf 'phase3 ssl.log selected records:\n'
+grep -E '"id.orig_p":(40300|40301)' "$phase3_logs/ssl.log"
+
+# 13. Print the evidence needed to review this run from the CI log.
 section "Evidence"
 docker image ls "$IMAGE"
 printf 'image ID (both tags): %s\n' "$version_id"
