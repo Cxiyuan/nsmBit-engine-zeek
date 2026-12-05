@@ -151,6 +151,39 @@ def main(argv: list[str]) -> int:
         )
     print(f"transient OK: {transient['fuid']} retried/failed, no object")
 
+    # Retry-success: object must exist after the extract file appeared, and the
+    # failure log must show at least one earlier upload_error/retry.
+    retry = manifest["retry"]
+    retry_key = args.prefix + retry["fuid"]
+    retry_head = head_or_none(client, args.bucket, retry_key)
+    if retry_head is None:
+        return fail(f"retry body {retry['fuid']} was not uploaded after retry")
+    if int(retry_head["ContentLength"]) != retry["size"]:
+        return fail(
+            f"retry body {retry['fuid']} size expected {retry['size']}, "
+            f"got {retry_head['ContentLength']}"
+        )
+    retry_meta = retry_head.get("Metadata", {})
+    if retry_meta.get("sha256") != retry["sha256"] or retry_meta.get("fuid") != retry["fuid"]:
+        return fail(f"retry body {retry['fuid']} metadata mismatch: {retry_meta!r}")
+    retry_object = client.get_object(Bucket=args.bucket, Key=retry_key)["Body"].read()
+    with open(os.path.join(args.fixture, "extract", retry["extracted"]), "rb") as handle:
+        retry_local = handle.read()
+    if retry_object != retry_local or hashlib.sha256(retry_object).hexdigest() != retry["sha256"]:
+        return fail(f"retry body {retry['fuid']} object bytes/sha256 mismatch")
+    if "upload_error" not in failure_reasons.get(retry["fuid"], set()):
+        return fail(
+            f"retry body {retry['fuid']} has no earlier upload_error evidence: "
+            f"{sorted(failure_reasons.get(retry['fuid'], set()))!r}"
+        )
+    if retry["fuid"] not in uploaded:
+        return fail(f"retry body {retry['fuid']} missing from uploaded.txt")
+    snapshot[retry["fuid"]] = {
+        "etag": retry_head["ETag"],
+        "last_modified": retry_head["LastModified"].isoformat(),
+    }
+    print(f"retry OK: {retry_key} uploaded after retry with failure evidence")
+
     for fuid in manifest["ignored"]:
         if head_or_none(client, args.bucket, args.prefix + fuid) is not None:
             return fail(f"ignored source {fuid} must not be uploaded")
@@ -160,9 +193,10 @@ def main(argv: list[str]) -> int:
             return fail(f"ignored source {fuid} must not appear in failures.log")
     print(f"ignored OK: {manifest['ignored']} skipped")
 
-    if uploaded != complete_fuids:
+    expected_uploaded = complete_fuids | {retry["fuid"]}
+    if uploaded != expected_uploaded:
         return fail(
-            f"uploaded.txt mismatch: expected {sorted(complete_fuids)!r}, "
+            f"uploaded.txt mismatch: expected {sorted(expected_uploaded)!r}, "
             f"got {sorted(uploaded)!r}"
         )
     print(f"uploaded.txt OK: {sorted(uploaded)}")

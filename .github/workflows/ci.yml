@@ -82,7 +82,7 @@ jobs:
             -e MINIO_ROOT_USER=testaccess -e MINIO_ROOT_PASSWORD=testsecret \
             -e MINIO_ACCESS_KEY=testaccess -e MINIO_SECRET_KEY=testsecret \
             -v "$RUNNER_TEMP/minio-data:/bitnami/minio/data" \
-            bitnamilegacy/minio:2025.7.23-debian-12-r5
+            bitnamilegacy/minio:2025.7.23-debian-12-r5@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null; then
               break
@@ -116,13 +116,16 @@ jobs:
             -e S3_ENDPOINT -e S3_BUCKET -e S3_PREFIX -e S3_ACCESS_KEY -e S3_SECRET_KEY \
             -e CHECK_REMOTE=true -e POLL_INTERVAL=0.2 \
             -e UPLOAD_BASE_BACKOFF=0.2 -e UPLOAD_MAX_BACKOFF=0.5 \
-            -e UPLOAD_MAX_ATTEMPTS=1 \
+            -e UPLOAD_MAX_ATTEMPTS=10 \
             nsmbit-uploader:test
+          sleep 2
+          cp "$FIXTURE_ROOT/retry-payload" "$FIXTURE_ROOT/extract/extract-Fretry1"
           for i in $(seq 1 120); do
             if [ -f "$FIXTURE_ROOT/state/uploaded.txt" ] && \
                grep -qx "FcompleteA1" "$FIXTURE_ROOT/state/uploaded.txt" && \
                grep -qx "FcompleteB2" "$FIXTURE_ROOT/state/uploaded.txt" && \
-               grep -qx "FcompleteC3" "$FIXTURE_ROOT/state/uploaded.txt"; then
+               grep -qx "FcompleteC3" "$FIXTURE_ROOT/state/uploaded.txt" && \
+               grep -qx "Fretry1" "$FIXTURE_ROOT/state/uploaded.txt"; then
               break
             fi
             sleep 0.5
@@ -130,6 +133,7 @@ jobs:
           grep -qx "FcompleteA1" "$FIXTURE_ROOT/state/uploaded.txt"
           grep -qx "FcompleteB2" "$FIXTURE_ROOT/state/uploaded.txt"
           grep -qx "FcompleteC3" "$FIXTURE_ROOT/state/uploaded.txt"
+          grep -qx "Fretry1" "$FIXTURE_ROOT/state/uploaded.txt"
           docker logs uploader
           docker stop -t 5 uploader
           rc="$(docker inspect --format '{{.State.ExitCode}}' uploader)"
@@ -159,13 +163,14 @@ jobs:
             -e S3_ENDPOINT -e S3_BUCKET -e S3_PREFIX -e S3_ACCESS_KEY -e S3_SECRET_KEY \
             -e CHECK_REMOTE=true -e POLL_INTERVAL=0.2 \
             -e UPLOAD_BASE_BACKOFF=0.2 -e UPLOAD_MAX_BACKOFF=0.5 \
-            -e UPLOAD_MAX_ATTEMPTS=1 \
+            -e UPLOAD_MAX_ATTEMPTS=10 \
             nsmbit-uploader:test
           for i in $(seq 1 60); do
             if [ -f "$FIXTURE_ROOT/state/uploaded.txt" ] && \
                grep -qx "FcompleteA1" "$FIXTURE_ROOT/state/uploaded.txt" && \
                grep -qx "FcompleteB2" "$FIXTURE_ROOT/state/uploaded.txt" && \
-               grep -qx "FcompleteC3" "$FIXTURE_ROOT/state/uploaded.txt"; then
+               grep -qx "FcompleteC3" "$FIXTURE_ROOT/state/uploaded.txt" && \
+               grep -qx "Fretry1" "$FIXTURE_ROOT/state/uploaded.txt"; then
               break
             fi
             sleep 0.5

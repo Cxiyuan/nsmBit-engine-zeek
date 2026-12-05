@@ -119,6 +119,19 @@ def main() -> int:
     records.append(record)
     manifest["ignored"].append("Fmime0001")
 
+    # Retry-success record: the local file is absent at startup and appears
+    # later; the uploader must retry and eventually upload it. The payload is
+    # kept outside extract/ so the CI can copy it in after a delay.
+    retry_data = b"nsmbit-retry-body\n" * 20
+    write_file(root, "retry-payload", retry_data)
+    records.append(base_record("Fretry1", "extract-Fretry1", retry_data))
+    manifest["retry"] = {
+        "fuid": "Fretry1",
+        "extracted": "extract-Fretry1",
+        "size": len(retry_data),
+        "sha256": hashlib.sha256(retry_data).hexdigest(),
+    }
+
     with open(os.path.join(logs, "files.log"), "w", encoding="utf-8") as handle:
         for record in records:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
