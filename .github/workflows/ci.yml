@@ -31,3 +31,177 @@ jobs:
             exit 1
           fi
           bash ci.sh
+
+  uploader-minio:
+    name: uploader-minio
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      S3_ENDPOINT: http://127.0.0.1:9000
+      S3_BUCKET: nsmbit-bodies
+      S3_PREFIX: bodies/
+      S3_ACCESS_KEY: testaccess
+      S3_SECRET_KEY: testsecret
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Assert uploader base and dependencies are pinned
+        run: |
+          set -euo pipefail
+          grep -Eq '^FROM python:3\.12-slim@sha256:[0-9a-f]{64}$' docker/uploader/Dockerfile
+          grep -Eq '^boto3==[0-9]' docker/uploader/requirements.txt
+          grep -Eq '^botocore==[0-9]' docker/uploader/requirements.txt
+
+      - name: Build uploader image
+        run: docker build -t nsmbit-uploader:test docker/uploader
+
+      - name: Assert non-root image and no baked credentials
+        run: |
+          set -euo pipefail
+          user="$(docker image inspect --format '{{.Config.User}}' nsmbit-uploader:test)"
+          [ "$user" = "uploader" ] || {
+            echo "::error::uploader image user is '$user', expected 'uploader'"
+            exit 1
+          }
+          docker run --rm --entrypoint id nsmbit-uploader:test
+          env_out="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' nsmbit-uploader:test)"
+          printf '%s\n' "$env_out"
+          if printf '%s\n' "$env_out" | grep -E '^(S3_ACCESS_KEY|S3_SECRET_KEY|S3_ENDPOINT)='; then
+            echo "::error::uploader image must not bake S3 credentials/endpoint"
+            exit 1
+          fi
+
+      - name: Create uploader fixtures
+        run: |
+          set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
+          python3 tests/fixtures/make_uploader_fixture.py "$FIXTURE_ROOT"
+
+      - name: Start MinIO
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/minio-data"
+          chmod 777 "$RUNNER_TEMP/minio-data"
+          docker run -d --name minio --network host \
+            -e MINIO_ROOT_USER=testaccess -e MINIO_ROOT_PASSWORD=testsecret \
+            -e MINIO_ACCESS_KEY=testaccess -e MINIO_SECRET_KEY=testsecret \
+            -v "$RUNNER_TEMP/minio-data:/bitnami/minio/data" \
+            bitnamilegacy/minio:2025.7.23-debian-12-r5@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null
+
+      - name: Create test bucket
+        run: |
+          docker run --rm --network host -v "$PWD/tests:/tests:ro" \
+            -e S3_ENDPOINT -e S3_ACCESS_KEY -e S3_SECRET_KEY \
+            --entrypoint python nsmbit-uploader:test \
+            /tests/fixtures/minio_make_bucket.py "$S3_BUCKET"
+
+      - name: Prepare fixture permissions
+        run: |
+          set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
+          chmod -R a+rX "$FIXTURE_ROOT/logs" "$FIXTURE_ROOT/extract"
+          chmod 777 "$FIXTURE_ROOT/state"
+
+      - name: Run uploader and wait for uploads
+        run: |
+          set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
+          docker run -d --name uploader --network host \
+            -v "$FIXTURE_ROOT/logs:/usr/local/zeek/logs:ro" \
+            -v "$FIXTURE_ROOT/extract:/usr/local/zeek/extract_files:ro" \
+            -v "$FIXTURE_ROOT/state:/var/lib/nsmbit-uploader" \
+            -e S3_ENDPOINT -e S3_BUCKET -e S3_PREFIX -e S3_ACCESS_KEY -e S3_SECRET_KEY \
+            -e CHECK_REMOTE=true -e POLL_INTERVAL=0.2 \
+            -e UPLOAD_BASE_BACKOFF=0.2 -e UPLOAD_MAX_BACKOFF=0.5 \
+            -e UPLOAD_MAX_ATTEMPTS=10 \
+            nsmbit-uploader:test
+          sleep 2
+          cp "$FIXTURE_ROOT/retry-payload" "$FIXTURE_ROOT/extract/extract-Fretry1"
+          for i in $(seq 1 120); do
+            if [ -f "$FIXTURE_ROOT/state/uploaded.txt" ] && \
+               grep -qx "FcompleteA1" "$FIXTURE_ROOT/state/uploaded.txt" && \
+               grep -qx "FcompleteB2" "$FIXTURE_ROOT/state/uploaded.txt" && \
+               grep -qx "FcompleteC3" "$FIXTURE_ROOT/state/uploaded.txt" && \
+               grep -qx "Fretry1" "$FIXTURE_ROOT/state/uploaded.txt"; then
+              break
+            fi
+            sleep 0.5
+          done
+          grep -qx "FcompleteA1" "$FIXTURE_ROOT/state/uploaded.txt"
+          grep -qx "FcompleteB2" "$FIXTURE_ROOT/state/uploaded.txt"
+          grep -qx "FcompleteC3" "$FIXTURE_ROOT/state/uploaded.txt"
+          grep -qx "Fretry1" "$FIXTURE_ROOT/state/uploaded.txt"
+          docker logs uploader
+          docker stop -t 5 uploader
+          rc="$(docker inspect --format '{{.State.ExitCode}}' uploader)"
+          [ "$rc" = "0" ] || { echo "::error::uploader exit code $rc"; exit 1; }
+
+      - name: Validate uploads, failures, and first-phase snapshot
+        run: |
+          set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
+          docker run --rm --network host \
+            -v "$PWD/tests:/tests:ro" -v "$FIXTURE_ROOT:/fixture" \
+            -e S3_ENDPOINT -e S3_ACCESS_KEY -e S3_SECRET_KEY \
+            --entrypoint python nsmbit-uploader:test \
+            /tests/check_uploader_minio.py --fixture /fixture \
+            --bucket "$S3_BUCKET" --prefix "$S3_PREFIX" \
+            --phase first --snapshot /fixture/state/snapshot.json
+
+      - name: Re-run uploader without uploaded.txt (CHECK_REMOTE idempotency)
+        run: |
+          set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
+          rm -f "$FIXTURE_ROOT/state/uploaded.txt"
+          docker run -d --name uploader2 --network host \
+            -v "$FIXTURE_ROOT/logs:/usr/local/zeek/logs:ro" \
+            -v "$FIXTURE_ROOT/extract:/usr/local/zeek/extract_files:ro" \
+            -v "$FIXTURE_ROOT/state:/var/lib/nsmbit-uploader" \
+            -e S3_ENDPOINT -e S3_BUCKET -e S3_PREFIX -e S3_ACCESS_KEY -e S3_SECRET_KEY \
+            -e CHECK_REMOTE=true -e POLL_INTERVAL=0.2 \
+            -e UPLOAD_BASE_BACKOFF=0.2 -e UPLOAD_MAX_BACKOFF=0.5 \
+            -e UPLOAD_MAX_ATTEMPTS=10 \
+            nsmbit-uploader:test
+          for i in $(seq 1 60); do
+            if [ -f "$FIXTURE_ROOT/state/uploaded.txt" ] && \
+               grep -qx "FcompleteA1" "$FIXTURE_ROOT/state/uploaded.txt" && \
+               grep -qx "FcompleteB2" "$FIXTURE_ROOT/state/uploaded.txt" && \
+               grep -qx "FcompleteC3" "$FIXTURE_ROOT/state/uploaded.txt" && \
+               grep -qx "Fretry1" "$FIXTURE_ROOT/state/uploaded.txt"; then
+              break
+            fi
+            sleep 0.5
+          done
+          docker logs uploader2
+          docker stop -t 5 uploader2
+          rc="$(docker inspect --format '{{.State.ExitCode}}' uploader2)"
+          [ "$rc" = "0" ] || { echo "::error::uploader2 exit code $rc"; exit 1; }
+
+      - name: Validate CHECK_REMOTE idempotency (second phase)
+        run: |
+          set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
+          docker run --rm --network host \
+            -v "$PWD/tests:/tests:ro" -v "$FIXTURE_ROOT:/fixture" \
+            -e S3_ENDPOINT -e S3_ACCESS_KEY -e S3_SECRET_KEY \
+            --entrypoint python nsmbit-uploader:test \
+            /tests/check_uploader_minio.py --fixture /fixture \
+            --bucket "$S3_BUCKET" --prefix "$S3_PREFIX" \
+            --phase second --snapshot /fixture/state/snapshot.json
+
+      - name: Print uploader and MinIO logs
+        if: always()
+        run: |
+          if docker inspect uploader >/dev/null 2>&1; then docker logs uploader; fi
+          if docker inspect uploader2 >/dev/null 2>&1; then docker logs uploader2; fi
+          if docker inspect minio >/dev/null 2>&1; then docker logs minio; fi
