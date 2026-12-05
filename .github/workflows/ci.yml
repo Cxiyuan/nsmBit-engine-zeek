@@ -76,15 +76,13 @@ jobs:
       - name: Start MinIO
         run: |
           set -euo pipefail
-          curl -fsSL https://dl.min.io/server/minio/release/linux-amd64/minio \
-            -o "$RUNNER_TEMP/minio"
-          chmod +x "$RUNNER_TEMP/minio"
           mkdir -p "$RUNNER_TEMP/minio-data"
-          nohup env MINIO_ROOT_USER=testaccess MINIO_ROOT_PASSWORD=testsecret \
-            "$RUNNER_TEMP/minio" server "$RUNNER_TEMP/minio-data" \
-            --address 127.0.0.1:9000 --console-address 127.0.0.1:9001 \
-            >"$RUNNER_TEMP/minio.log" 2>&1 &
-          echo $! >"$RUNNER_TEMP/minio.pid"
+          chmod 777 "$RUNNER_TEMP/minio-data"
+          docker run -d --name minio --network host \
+            -e MINIO_ROOT_USER=testaccess -e MINIO_ROOT_PASSWORD=testsecret \
+            -e MINIO_ACCESS_KEY=testaccess -e MINIO_SECRET_KEY=testsecret \
+            -v "$RUNNER_TEMP/minio-data:/bitnami/minio/data" \
+            bitnamilegacy/minio:2025.7.23-debian-12-r5
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null; then
               break
@@ -194,4 +192,4 @@ jobs:
         run: |
           if docker inspect uploader >/dev/null 2>&1; then docker logs uploader; fi
           if docker inspect uploader2 >/dev/null 2>&1; then docker logs uploader2; fi
-          if [ -f "$RUNNER_TEMP/minio.log" ]; then cat "$RUNNER_TEMP/minio.log"; fi
+          if docker inspect minio >/dev/null 2>&1; then docker logs minio; fi
