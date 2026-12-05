@@ -498,6 +498,9 @@ printf 'body baseline http.log contents:\n'
 cat "$BODY_LOGS/http.log"
 printf 'body baseline files.log contents:\n'
 cat "$BODY_LOGS/files.log"
+if ! python3 tests/check_http_headers.py "$BODY_LOGS/http.log"; then
+    fail "complete top-level header blocks failed"
+fi
 
 section "Configurable MinIO body paths"
 run_body_case minio_paths /fixtures/minio_path.zeek

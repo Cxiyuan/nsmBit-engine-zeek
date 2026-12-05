@@ -129,6 +129,9 @@ def check_http_side(path: str, lineno: int, record: dict, case: dict,
                 f"got {record.get('req_body_minio_path')!r}"
             )
             return False
+        if "req_http_minio_path" in record:
+            fail(f"{path}:{lineno}: req_http_minio_path must be absent (body-only contract)")
+            return False
         if not check_encoding(path, lineno, record, "req_content_encoding", case["req_encoding"]):
             return False
     else:
@@ -171,6 +174,9 @@ def check_http_side(path: str, lineno: int, record: dict, case: dict,
                 f"{path}:{lineno}: resp_body_minio_path expected {expected_path!r} for {uri}, "
                 f"got {record.get('resp_body_minio_path')!r}"
             )
+            return False
+        if "resp_http_minio_path" in record:
+            fail(f"{path}:{lineno}: resp_http_minio_path must be absent (body-only contract)")
             return False
         if not check_encoding(path, lineno, record, "resp_content_encoding", case["resp_encoding"]):
             return False
@@ -251,7 +257,7 @@ def check_extracted(prefix: str, files_path: str, files_records, fuid: str,
         )
         return False
 
-    if record.get("extracted_size") != len(expected):
+    if record.get("extracted_size") is not None and record.get("extracted_size") != len(expected):
         fail(
             f"{files_path}:{lineno}: extracted_size expected {len(expected)}, "
             f"got {record.get('extracted_size')!r}"
@@ -261,6 +267,20 @@ def check_extracted(prefix: str, files_path: str, files_records, fuid: str,
         fail(
             f"{files_path}:{lineno}: extracted_cutoff expected false, "
             f"got {record.get('extracted_cutoff')!r}"
+        )
+        return False
+    # Stock FileExtract only sets extracted_size on cutoff. Complete bodies are
+    # validated with total_bytes/seen_bytes plus the host file size/hash.
+    if record.get("total_bytes") != len(expected):
+        fail(
+            f"{files_path}:{lineno}: total_bytes expected {len(expected)}, "
+            f"got {record.get('total_bytes')!r}"
+        )
+        return False
+    if record.get("seen_bytes") != len(expected):
+        fail(
+            f"{files_path}:{lineno}: seen_bytes expected {len(expected)}, "
+            f"got {record.get('seen_bytes')!r}"
         )
         return False
     expected_sha256 = hashlib.sha256(expected).hexdigest()

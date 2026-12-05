@@ -246,7 +246,8 @@ def http_request(method: str, uri: str, headers: list[str], body: bytes,
 
 
 def http_response(status: int, body: bytes, content_type: str = "text/plain",
-                  content_encoding: str | None = None) -> bytes:
+                  content_encoding: str | None = None,
+                  extra_headers: list[str] | None = None) -> bytes:
     lines = [f"HTTP/1.1 {status} {STATUS_REASONS[status]}"]
     if body:
         lines.append(f"Content-Type: {content_type}")
@@ -255,6 +256,7 @@ def http_response(status: int, body: bytes, content_type: str = "text/plain",
             lines.append(f"Content-Encoding: {content_encoding}")
     elif status == 200:
         lines.append("Content-Length: 0")
+    lines.extend(extra_headers or [])
     lines.append("Connection: close")
     return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body
 
@@ -262,6 +264,7 @@ def http_response(status: int, body: bytes, content_type: str = "text/plain",
 def body_case(name, port, method, uri, request_body, response_status, response_body,
               response_content_type="text/plain", request_headers=None,
               req_encoding=None, resp_encoding=None,
+              response_extra_headers=None,
               expected_req=None, expected_resp=None):
     if expected_req is None:
         expected_req = request_body if request_body else None
@@ -277,6 +280,7 @@ def body_case(name, port, method, uri, request_body, response_status, response_b
         "response_body": response_body,
         "response_content_type": response_content_type,
         "request_headers": request_headers or [],
+        "response_extra_headers": response_extra_headers or [],
         "req_encoding": req_encoding,
         "resp_encoding": resp_encoding,
         "expected_req": expected_req,
@@ -284,12 +288,32 @@ def body_case(name, port, method, uri, request_body, response_status, response_b
     }
 
 
+def build_case_request(case: dict) -> bytes:
+    return http_request(
+        case["method"], case["uri"], case["request_headers"],
+        case["request_body"], case["req_encoding"],
+    )
+
+
+def build_case_response(case: dict) -> bytes:
+    return http_response(
+        case["response_status"], case["response_body"],
+        case["response_content_type"], case["resp_encoding"],
+        case["response_extra_headers"],
+    )
+
+
 BODY_CASES = [
     body_case("form", 40100, "POST", "/form", FORM_BODY, 200, b"OK",
               request_headers=[
                   "Content-Type: application/x-www-form-urlencoded",
+                  "X-Test-Request: x-value",
                   "Cookie: session=alpha",
                   "Authorization: Auth-Scheme alpha-value",
+              ],
+              response_extra_headers=[
+                  "Set-Cookie: session=beta; Path=/",
+                  "Set-Cookie: theme=dark; HttpOnly",
               ]),
     body_case("json", 40101, "POST", "/json", JSON_BODY, 200, b"OK",
               request_headers=["Content-Type: application/json"]),
@@ -497,14 +521,8 @@ def build_pcap() -> tuple[bytes, int, int]:
     ]
 
     for case in BODY_CASES:
-        request = http_request(
-            case["method"], case["uri"], case["request_headers"],
-            case["request_body"], case["req_encoding"],
-        )
-        response = http_response(
-            case["response_status"], case["response_body"],
-            case["response_content_type"], case["resp_encoding"],
-        )
+        request = build_case_request(case)
+        response = build_case_response(case)
         connections.append((
             connection_frames(
                 case["port"], 20000 + case["port"], 30000 + case["port"],
