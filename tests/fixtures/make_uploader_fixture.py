@@ -92,7 +92,9 @@ def main() -> int:
         extracted = f"extract-{fuid}"
         if reason != "unsafe_path":
             write_file(extract, extracted, data)
-        record = base_record(fuid, extracted, data, **overrides)
+        record_overrides = dict(overrides)
+        record_extracted = record_overrides.pop("extracted", extracted)
+        record = base_record(fuid, record_extracted, data, **record_overrides)
         if overrides.get("sha256", "keep") is None:
             record.pop("sha256", None)
         records.append(record)
