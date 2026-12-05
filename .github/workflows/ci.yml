@@ -42,7 +42,6 @@ jobs:
       S3_PREFIX: bodies/
       S3_ACCESS_KEY: testaccess
       S3_SECRET_KEY: testsecret
-      FIXTURE_ROOT: ${{ runner.temp }}/uploader-fixture
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -69,7 +68,10 @@ jobs:
           fi
 
       - name: Create uploader fixtures
-        run: python3 tests/fixtures/make_uploader_fixture.py "$FIXTURE_ROOT"
+        run: |
+          set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
+          python3 tests/fixtures/make_uploader_fixture.py "$FIXTURE_ROOT"
 
       - name: Start MinIO
         run: |
@@ -95,12 +97,15 @@ jobs:
 
       - name: Prepare fixture permissions
         run: |
+          set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
           chmod -R a+rX "$FIXTURE_ROOT/logs" "$FIXTURE_ROOT/extract"
           chmod 777 "$FIXTURE_ROOT/state"
 
       - name: Run uploader and wait for uploads
         run: |
           set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
           docker run -d --name uploader --network nsmbit-test \
             -v "$FIXTURE_ROOT/logs:/usr/local/zeek/logs:ro" \
             -v "$FIXTURE_ROOT/extract:/usr/local/zeek/extract_files:ro" \
@@ -129,6 +134,8 @@ jobs:
 
       - name: Validate uploads, failures, and first-phase snapshot
         run: |
+          set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
           docker run --rm --network nsmbit-test \
             -v "$PWD/tests:/tests:ro" -v "$FIXTURE_ROOT:/fixture" \
             -e S3_ENDPOINT -e S3_ACCESS_KEY -e S3_SECRET_KEY \
@@ -140,6 +147,7 @@ jobs:
       - name: Re-run uploader without uploaded.txt (CHECK_REMOTE idempotency)
         run: |
           set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
           rm -f "$FIXTURE_ROOT/state/uploaded.txt"
           docker run -d --name uploader2 --network nsmbit-test \
             -v "$FIXTURE_ROOT/logs:/usr/local/zeek/logs:ro" \
@@ -166,6 +174,8 @@ jobs:
 
       - name: Validate CHECK_REMOTE idempotency (second phase)
         run: |
+          set -euo pipefail
+          FIXTURE_ROOT="${RUNNER_TEMP}/uploader-fixture"
           docker run --rm --network nsmbit-test \
             -v "$PWD/tests:/tests:ro" -v "$FIXTURE_ROOT:/fixture" \
             -e S3_ENDPOINT -e S3_ACCESS_KEY -e S3_SECRET_KEY \
