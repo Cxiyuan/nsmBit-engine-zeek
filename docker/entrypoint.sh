@@ -2,9 +2,9 @@
 # nsmBit engine-zeek entrypoint.
 #
 # Arguments are passed through verbatim to the Zeek binary, for example:
-#   docker run ... engine-zeek -r /pcaps/trace.pcap local
+#   docker run ... engine-zeek -r /pcaps/trace.pcap nsmbit
 # With no arguments, ZEEK_INTERFACE selects the interface to capture from and
-# ZEEK_SCRIPT selects the policy script to load (default: local).
+# ZEEK_SCRIPT selects the policy script to load (default: nsmbit).
 set -eu
 
 ZEEK_BIN="${ZEEK_BIN:-/usr/local/zeek/bin/zeek}"
@@ -14,7 +14,7 @@ if [ "$#" -gt 0 ]; then
 fi
 
 if [ -n "${ZEEK_INTERFACE:-}" ]; then
-    exec "$ZEEK_BIN" -i "$ZEEK_INTERFACE" "${ZEEK_SCRIPT:-local}"
+    exec "$ZEEK_BIN" -i "$ZEEK_INTERFACE" "${ZEEK_SCRIPT:-nsmbit}"
 fi
 
 cat >&2 <<'EOF'
@@ -26,7 +26,8 @@ Usage:
       -e ZEEK_INTERFACE=eth0 engine-zeek
 
   Analyze a pcap from a mounted directory:
-    docker run --rm -v "$PWD/pcaps:/pcaps:ro" engine-zeek -r /pcaps/trace.pcap local
+    docker run --rm -v "$PWD/pcaps:/pcaps:ro" \
+      -v "$PWD/logs:/usr/local/zeek/logs" engine-zeek -r /pcaps/trace.pcap nsmbit
 
   All Zeek arguments are passed through unchanged, e.g. -i, -r, -C, -v.
 EOF
