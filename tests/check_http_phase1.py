@@ -33,7 +33,9 @@ EXPECTED_HEADER_ORDER = [
     "UPGRADE",
 ]
 EXPECTED_LATENCY = 0.02
-LATENCY_TOLERANCE = 0.005
+LATENCY_TOLERANCE = 0.0005
+VERSION_URI = "/version-probe"
+EXPECTED_REQUEST_VERSION = "1.0"
 
 
 def fail(message: str) -> int:
@@ -109,6 +111,29 @@ def main(argv: list[str]) -> int:
             f"(tolerance {LATENCY_TOLERANCE}s), got {latency!r}"
         )
 
+    version_records = [
+        (record_lineno, candidate)
+        for record_lineno, candidate in records
+        if candidate.get("uri") == VERSION_URI
+    ]
+    if len(version_records) != 1:
+        return fail(
+            f"{path}: expected exactly 1 record with uri {VERSION_URI!r}, "
+            f"found {len(version_records)}"
+        )
+    version_lineno, version_record = version_records[0]
+    if version_record.get("raw_http_version") != EXPECTED_REQUEST_VERSION:
+        return fail(
+            f"{path}:{version_lineno}: raw_http_version expected "
+            f"{EXPECTED_REQUEST_VERSION!r} (request line; the response is HTTP/1.1), "
+            f"got {version_record.get('raw_http_version')!r}"
+        )
+    if version_record.get("version") != EXPECTED_REQUEST_VERSION:
+        return fail(
+            f"{path}:{version_lineno}: stock version field expected "
+            f"{EXPECTED_REQUEST_VERSION!r}, got {version_record.get('version')!r}"
+        )
+
     print(
         f"http.log Phase 1 OK: {path}:{lineno}: "
         f"x_real_ip={record['x_real_ip']!r}, via={record['via']!r}, "
@@ -117,6 +142,11 @@ def main(argv: list[str]) -> int:
         f"raw_http_version={record['raw_http_version']!r}, "
         f"upgrade={record['upgrade']!r}, "
         f"header_order={header_order!r}, resp_latency={latency}"
+    )
+    print(
+        f"http.log request version OK: {path}:{version_lineno}: "
+        f"raw_http_version={version_record['raw_http_version']!r} "
+        f"(response was HTTP/1.1)"
     )
     return 0
 

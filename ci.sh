@@ -436,6 +436,12 @@ done
 if ! python3 tests/check_http_phase1.py "$phase1_http_log"; then
     fail "http.log does not contain the expected Phase 1 enrichment fields"
 fi
+if ! python3 tests/check_http_header_cap.py "$phase1_http_log"; then
+    fail "http.log header_order does not enforce the 64-entry cap"
+fi
+if ! python3 tests/check_http_keepalive.py "$phase1_http_log"; then
+    fail "http.log keep-alive transactions do not have independent enrichment fields"
+fi
 if ! python3 tests/check_conn_phase1.py "$phase1_http_log" "$phase1_conn_log"; then
     fail "conn.log does not contain the expected Phase 1 connection context fields"
 fi

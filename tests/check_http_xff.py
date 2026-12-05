@@ -14,6 +14,17 @@ import sys
 XFF_URI = "/xff-test"
 EXPECTED_XFF = "203.0.113.7, 198.51.100.9, 192.0.2.44"
 PLAIN_URI = "/no-xff"
+# These fields are enrichment-only: the /no-xff request/response does not
+# carry the corresponding headers, so each field must be absent rather than
+# logged as an empty string. header_order, resp_latency and raw_http_version
+# are present on every request and are intentionally not listed here.
+MISSING_ENRICHMENT_FIELDS = (
+    "x_real_ip",
+    "via",
+    "orig_content_type",
+    "resp_content_type",
+    "upgrade",
+)
 
 
 def fail(message: str) -> int:
@@ -65,10 +76,17 @@ def main(argv: list[str]) -> int:
         return fail(
             f"{path}:{plain_lineno}: xff field must be absent for {PLAIN_URI}, got {plain_record['xff']!r}"
         )
+    for field in MISSING_ENRICHMENT_FIELDS:
+        if field in plain_record:
+            return fail(
+                f"{path}:{plain_lineno}: field {field!r} must be absent for "
+                f"{PLAIN_URI}, got {plain_record[field]!r}"
+            )
 
     print(
         f"http.log OK: {path}: xff={actual!r} for {XFF_URI}; "
-        f"{PLAIN_URI} has no xff field"
+        f"{PLAIN_URI} has no xff field and none of "
+        f"{list(MISSING_ENRICHMENT_FIELDS)!r}"
     )
     return 0
 

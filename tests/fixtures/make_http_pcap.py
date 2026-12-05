@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Generate a deterministic HTTP pcap that exercises X-Forwarded-For and
-Phase 1 HTTP enrichment logging.
+"""Generate a deterministic HTTP pcap for the Phase 1 enrichment tests.
 
-Three TCP connections to 192.0.2.20:80 are included:
+Connections to 192.0.2.20:80:
 
   * 192.0.2.10:40000 requests /xff-test with two X-Forwarded-For headers;
-  * 192.0.2.10:40001 requests /no-xff without any X-Forwarded-For header;
-  * 192.0.2.10:40002 requests /phase1 with the Phase 1 enrichment headers.
+  * 192.0.2.10:40001 requests /no-xff without any enrichment headers;
+  * 192.0.2.10:40002 requests /phase1 with the Phase 1 headers (20ms reply);
+  * 192.0.2.10:40003 requests /header-cap with 70 request headers;
+  * 192.0.2.10:40004 sends /keepalive-1 then /keepalive-2 on one connection
+    (20ms and 30ms reply latencies respectively);
+  * 192.0.2.10:40005 sends an HTTP/1.0 request to /version-probe and gets an
+    HTTP/1.1 response.
 
 Only the Python standard library is used. IPv4/TCP checksums and sequence
 numbers are computed so Zeek accepts the packets without -C.
@@ -86,14 +90,79 @@ PHASE1_RESPONSE = (
     b"OK"
 )
 
-# Per-packet timestamp deltas in microseconds. The Phase 1 response follows
-# its request by 20ms (request at +3ms, server ACK at +4ms, response at +23ms),
-# which is what the resp_latency assertion expects.
-CONNECTION_DELTAS_US = [
+HEADER_CAP_COUNT = 70
+
+
+def header_cap_request() -> bytes:
+    """Request with more headers than the header_order cap (64)."""
+    headers = "".join(
+        f"X-Cap-{index:02d}: cap-{index:02d}\r\n" for index in range(HEADER_CAP_COUNT)
+    )
+    return b"GET /header-cap HTTP/1.1\r\n" + headers.encode("ascii") + b"\r\n"
+
+
+KEEPALIVE_REQUEST_1 = (
+    b"GET /keepalive-1 HTTP/1.1\r\n"
+    b"Host: example.test\r\n"
+    b"User-Agent: nsmbit-test\r\n"
+    b"X-Real-IP: 203.0.113.20\r\n"
+    b"Via: 1.1 proxy-ka\r\n"
+    b"Upgrade: ka-upgrade\r\n"
+    b"Content-Type: text/plain\r\n"
+    b"\r\n"
+)
+
+KEEPALIVE_RESPONSE_1 = (
+    b"HTTP/1.1 200 OK\r\n"
+    b"Content-Type: text/plain\r\n"
+    b"Content-Length: 2\r\n"
+    b"Connection: keep-alive\r\n"
+    b"\r\n"
+    b"OK"
+)
+
+# The second transaction intentionally omits X-Real-IP, Via and Upgrade so the
+# checker can prove per-transaction state is not inherited from transaction 1.
+KEEPALIVE_REQUEST_2 = (
+    b"GET /keepalive-2 HTTP/1.1\r\n"
+    b"Host: example.test\r\n"
+    b"User-Agent: nsmbit-test\r\n"
+    b"Content-Type: application/json\r\n"
+    b"\r\n"
+)
+
+KEEPALIVE_RESPONSE_2 = (
+    b"HTTP/1.1 200 OK\r\n"
+    b"Content-Type: application/json\r\n"
+    b"Content-Length: 2\r\n"
+    b"Connection: close\r\n"
+    b"\r\n"
+    b"OK"
+)
+
+# Request line says HTTP/1.0 while the response says HTTP/1.1, so the
+# raw_http_version assertion can only pass when the request line is used.
+VERSION_REQUEST = (
+    b"GET /version-probe HTTP/1.0\r\n"
+    b"Host: example.test\r\n"
+    b"User-Agent: nsmbit-test\r\n"
+    b"\r\n"
+)
+
+# Per-packet timestamp deltas in microseconds.
+NORMAL_DELTAS_US = [
     0, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000,
 ]
+# /phase1: request at +102ms, server ACK at +103ms, response at +122ms, so only
+# an implementation anchored at the request produces the expected 20ms.
 PHASE1_DELTAS_US = [
-    0, 1000, 1000, 1000, 1000, 19000, 1000, 1000, 1000, 1000, 1000,
+    0, 1000, 1000, 100000, 1000, 19000, 1000, 1000, 1000, 1000, 1000,
+]
+# Keep-alive: request 1 at +52ms / response 1 at +72ms (20ms); request 2 at
+# +123ms / response 2 at +153ms (30ms).
+KEEPALIVE_DELTAS_US = [
+    0, 1000, 1000, 50000, 1000, 19000, 1000, 50000, 1000, 29000, 1000,
+    1000, 1000, 1000, 1000,
 ]
 
 _next_ident = 1
@@ -139,53 +208,115 @@ def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, fl
     return ethernet_header + ip_header + tcp_header + payload
 
 
-def connection_frames(client_port, client_isn, server_isn, request, response):
-    client_next = client_isn + 1
-    server_next = server_isn + 1
+def client_frame(client_port, seq, ack, flags, payload):
+    return tcp_frame(
+        CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, HTTP_PORT,
+        seq, ack, flags, payload,
+    )
+
+
+def server_frame(client_port, seq, ack, flags, payload):
+    return tcp_frame(
+        SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, HTTP_PORT, client_port,
+        seq, ack, flags, payload,
+    )
+
+
+def handshake_frames(client_port, client_isn, server_isn):
     return [
-        # Three-way handshake.
-        tcp_frame(CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, HTTP_PORT,
-                  client_isn, 0, FLAG_SYN, b""),
-        tcp_frame(SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, HTTP_PORT, client_port,
-                  server_isn, client_isn + 1, FLAG_SYN | FLAG_ACK, b""),
-        tcp_frame(CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, HTTP_PORT,
-                  client_next, server_next, FLAG_ACK, b""),
-        # Request, response, and the acknowledgements around them.
-        tcp_frame(CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, HTTP_PORT,
-                  client_next, server_next, FLAG_PSH | FLAG_ACK, request),
-        tcp_frame(SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, HTTP_PORT, client_port,
-                  server_next, client_next + len(request), FLAG_ACK, b""),
-        tcp_frame(SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, HTTP_PORT, client_port,
-                  server_next, client_next + len(request), FLAG_PSH | FLAG_ACK, response),
-        tcp_frame(CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, HTTP_PORT,
-                  client_next + len(request), server_next + len(response), FLAG_ACK, b""),
-        # FIN/ACK teardown from each side.
-        tcp_frame(CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, HTTP_PORT,
-                  client_next + len(request), server_next + len(response), FLAG_FIN | FLAG_ACK, b""),
-        tcp_frame(SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, HTTP_PORT, client_port,
-                  server_next + len(response), client_next + len(request) + 1, FLAG_ACK, b""),
-        tcp_frame(SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, HTTP_PORT, client_port,
-                  server_next + len(response), client_next + len(request) + 1, FLAG_FIN | FLAG_ACK, b""),
-        tcp_frame(CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, HTTP_PORT,
-                  client_next + len(request) + 1, server_next + len(response) + 1, FLAG_ACK, b""),
+        client_frame(client_port, client_isn, 0, FLAG_SYN, b""),
+        server_frame(client_port, server_isn, client_isn + 1, FLAG_SYN | FLAG_ACK, b""),
+        client_frame(client_port, client_isn + 1, server_isn + 1, FLAG_ACK, b""),
     ]
 
 
-def build_pcap() -> bytes:
+def teardown_frames(client_port, client_seq, server_seq):
+    return [
+        client_frame(client_port, client_seq, server_seq, FLAG_FIN | FLAG_ACK, b""),
+        server_frame(client_port, server_seq, client_seq + 1, FLAG_ACK, b""),
+        server_frame(client_port, server_seq, client_seq + 1, FLAG_FIN | FLAG_ACK, b""),
+        client_frame(client_port, client_seq + 1, server_seq + 1, FLAG_ACK, b""),
+    ]
+
+
+def connection_frames(client_port, client_isn, server_isn, request, response):
+    client_next = client_isn + 1
+    server_next = server_isn + 1
+    return (
+        handshake_frames(client_port, client_isn, server_isn)
+        + [
+            client_frame(client_port, client_next, server_next, FLAG_PSH | FLAG_ACK, request),
+            server_frame(client_port, server_next, client_next + len(request), FLAG_ACK, b""),
+            server_frame(client_port, server_next, client_next + len(request), FLAG_PSH | FLAG_ACK, response),
+            client_frame(client_port, client_next + len(request), server_next + len(response), FLAG_ACK, b""),
+        ]
+        + teardown_frames(
+            client_port,
+            client_next + len(request),
+            server_next + len(response),
+        )
+    )
+
+
+def keepalive_frames(client_port, client_isn, server_isn, request1, response1, request2, response2):
+    client_next = client_isn + 1
+    server_next = server_isn + 1
+    client_after_request1 = client_next + len(request1)
+    server_after_response1 = server_next + len(response1)
+    client_after_request2 = client_after_request1 + len(request2)
+    server_after_response2 = server_after_response1 + len(response2)
+    return (
+        handshake_frames(client_port, client_isn, server_isn)
+        + [
+            # Transaction 1.
+            client_frame(client_port, client_next, server_next, FLAG_PSH | FLAG_ACK, request1),
+            server_frame(client_port, server_next, client_after_request1, FLAG_ACK, b""),
+            server_frame(client_port, server_next, client_after_request1, FLAG_PSH | FLAG_ACK, response1),
+            client_frame(client_port, client_after_request1, server_after_response1, FLAG_ACK, b""),
+            # Transaction 2 on the same TCP connection.
+            client_frame(client_port, client_after_request1, server_after_response1, FLAG_PSH | FLAG_ACK, request2),
+            server_frame(client_port, server_after_response1, client_after_request2, FLAG_ACK, b""),
+            server_frame(client_port, server_after_response1, client_after_request2, FLAG_PSH | FLAG_ACK, response2),
+            client_frame(client_port, client_after_request2, server_after_response2, FLAG_ACK, b""),
+        ]
+        + teardown_frames(client_port, client_after_request2, server_after_response2)
+    )
+
+
+def build_pcap() -> tuple[bytes, int, int]:
     connections = [
-        (connection_frames(40000, 1000, 5000, XFF_REQUEST, RESPONSE), CONNECTION_DELTAS_US),
-        (connection_frames(40001, 2000, 7000, PLAIN_REQUEST, RESPONSE), CONNECTION_DELTAS_US),
-        (connection_frames(40002, 3000, 9000, PHASE1_REQUEST, PHASE1_RESPONSE), PHASE1_DELTAS_US),
+        # (frames, deltas, number of HTTP requests)
+        (connection_frames(40000, 1000, 5000, XFF_REQUEST, RESPONSE), NORMAL_DELTAS_US, 1),
+        (connection_frames(40001, 2000, 7000, PLAIN_REQUEST, RESPONSE), NORMAL_DELTAS_US, 1),
+        (connection_frames(40002, 3000, 9000, PHASE1_REQUEST, PHASE1_RESPONSE), PHASE1_DELTAS_US, 1),
+        (connection_frames(40003, 4000, 11000, header_cap_request(), RESPONSE), NORMAL_DELTAS_US, 1),
+        (
+            keepalive_frames(
+                40004, 5000, 13000,
+                KEEPALIVE_REQUEST_1, KEEPALIVE_RESPONSE_1,
+                KEEPALIVE_REQUEST_2, KEEPALIVE_RESPONSE_2,
+            ),
+            KEEPALIVE_DELTAS_US,
+            2,
+        ),
+        (connection_frames(40005, 6000, 15000, VERSION_REQUEST, RESPONSE), NORMAL_DELTAS_US, 1),
     ]
 
     packets = []
     start_us = 0
-    for frames, deltas in connections:
+    request_count = 0
+    for frames, deltas, connection_requests in connections:
+        if len(frames) != len(deltas):
+            raise ValueError(
+                f"frame/delta length mismatch: {len(frames)} frames, "
+                f"{len(deltas)} deltas"
+            )
         current_us = start_us
         for frame, delta in zip(frames, deltas):
             current_us += delta
             packets.append((current_us, frame))
         start_us = current_us + 10000  # 10ms idle before the next connection
+        request_count += connection_requests
 
     data = bytearray(struct.pack(
         "<IHHIIII", PCAP_MAGIC, PCAP_VERSION_MAJOR, PCAP_VERSION_MINOR,
@@ -196,7 +327,7 @@ def build_pcap() -> bytes:
         ts_usec = offset_us % 1_000_000
         data += struct.pack("<IIII", ts_sec, ts_usec, len(frame), len(frame))
         data += frame
-    return bytes(data)
+    return bytes(data), len(packets), request_count
 
 
 def main(argv: list[str]) -> int:
@@ -205,7 +336,7 @@ def main(argv: list[str]) -> int:
         return 2
 
     output_path = argv[1]
-    data = build_pcap()
+    data, packet_count, request_count = build_pcap()
     with open(output_path, "wb") as handle:
         handle.write(data)
 
@@ -221,7 +352,7 @@ def main(argv: list[str]) -> int:
 
     print(
         f"wrote {output_path}: {len(written)} bytes, magic=0x{magic:08x}, "
-        f"33 packets, 3 HTTP requests"
+        f"{packet_count} packets, {request_count} HTTP requests"
     )
     return 0
 
