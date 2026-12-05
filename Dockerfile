@@ -24,7 +24,12 @@ ENV NSMBIT_NOTICE_SUPPRESSION=enabled
 
 # Zeek writes its logs to the process working directory. Prepare a dedicated
 # logs directory so deployments can mount a volume there for persistence.
-RUN mkdir -p /usr/local/zeek/logs /usr/local/zeek/share/zeek/site
+#
+# Extracted HTTP bodies are written to FileExtract::prefix
+# (/usr/local/zeek/extract_files/). Deployments MUST mount a persistent volume
+# there; disk quota, retention, and cleanup are deployment-owned. The image
+# only creates the default directory so Zeek can start without a mount.
+RUN mkdir -p /usr/local/zeek/logs /usr/local/zeek/extract_files /usr/local/zeek/share/zeek/site
 
 # The base image already installs the stock Zeek site policy (local.zeek); add
 # the nsmBit policy alongside it rather than replacing it, so upstream updates

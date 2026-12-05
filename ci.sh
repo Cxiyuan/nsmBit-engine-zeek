@@ -446,7 +446,165 @@ if ! python3 tests/check_conn_phase1.py "$phase1_http_log" "$phase1_conn_log"; t
     fail "conn.log does not contain the expected Phase 1 connection context fields"
 fi
 
-# 11. Print the evidence needed to review this run from the CI log.
+# 11. Phase 2: full HTTP body extraction, references, hashes, entropy,
+#     encodings, multipart, switches, limit cutoff, and write-failure detection.
+assert_json_log() {
+    local log_path="$1"
+    local log_name
+    log_name="$(basename "$log_path")"
+    if [ ! -f "$log_path" ]; then
+        ls -la "$(dirname "$log_path")" >&2
+        fail "${log_name} was not created"
+    fi
+    [ -s "$log_path" ] || fail "${log_name} is empty"
+    local first_line
+    first_line="$(awk 'NF { print; exit }' "$log_path")"
+    [ -n "$first_line" ] || fail "${log_name} has no non-empty lines"
+    if [[ "$first_line" != "{"* ]]; then
+        printf '%s\n' "$first_line" >&2
+        fail "${log_name} is not JSON"
+    fi
+}
+
+run_body_case() {
+    local name="$1"; shift
+    local root="$REPO_ROOT/tests/out-body/$name"
+    rm -rf "$root"
+    mkdir -p "$root/logs" "$root/extract"
+    local stderr_file="$tmpdir/body-$name.err"
+    if docker run --rm \
+        -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+        -v "$root/logs:/usr/local/zeek/logs" \
+        -v "$root/extract:/usr/local/zeek/extract_files" \
+        "$IMAGE_REF" -r /fixtures/http.pcap nsmbit "$@" \
+        >"$tmpdir/body-$name.out" 2>"$stderr_file"; then
+        :
+    else
+        local rc=$?
+        cat "$tmpdir/body-$name.out" "$stderr_file" >&2
+        fail "body extraction case '${name}' exited with code ${rc}"
+    fi
+    cat "$tmpdir/body-$name.out" "$stderr_file"
+    BODY_LOGS="$root/logs"
+    BODY_EXTRACT="$root/extract"
+    BODY_STDERR="$stderr_file"
+}
+
+section "Extract full HTTP bodies (baseline)"
+run_body_case baseline
+assert_json_log "$BODY_LOGS/http.log"
+assert_json_log "$BODY_LOGS/files.log"
+printf 'body baseline http.log contents:\n'
+cat "$BODY_LOGS/http.log"
+printf 'body baseline files.log contents:\n'
+cat "$BODY_LOGS/files.log"
+if ! python3 tests/check_http_std_headers.py "$BODY_LOGS/http.log"; then
+    fail "standard header fields / extras / top-level guard failed"
+fi
+
+section "Configurable MinIO body paths"
+run_body_case minio_paths /fixtures/minio_path.zeek
+assert_json_log "$BODY_LOGS/http.log"
+if ! python3 tests/check_body_matrix.py --http-only \
+    --bucket nsmbit-test-bucket --prefix test/prefix/ \
+    "$BODY_LOGS/http.log" "$BODY_LOGS/files.log" "$BODY_EXTRACT"; then
+    fail "configurable MinIO bucket/prefix paths failed"
+fi
+
+section "Body extraction switches"
+run_body_case noextract /fixtures/disable_body_extract.zeek
+assert_json_log "$BODY_LOGS/http.log"
+assert_json_log "$BODY_LOGS/files.log"
+if ! python3 tests/check_body_modes.py noextract \
+    "$BODY_LOGS/http.log" "$BODY_LOGS/files.log" "$BODY_EXTRACT"; then
+    fail "extract_http_bodies=F semantics failed"
+fi
+
+run_body_case noheaders /fixtures/disable_sensitive_headers.zeek
+assert_json_log "$BODY_LOGS/http.log"
+assert_json_log "$BODY_LOGS/files.log"
+if ! python3 tests/check_body_modes.py noheaders \
+    "$BODY_LOGS/http.log" "$BODY_LOGS/files.log" "$BODY_EXTRACT"; then
+    fail "capture_sensitive_http=F semantics failed"
+fi
+
+run_body_case noextras /fixtures/disable_extra_headers.zeek
+assert_json_log "$BODY_LOGS/http.log"
+assert_json_log "$BODY_LOGS/files.log"
+if ! python3 tests/check_body_modes.py noextras \
+    "$BODY_LOGS/http.log" "$BODY_LOGS/files.log" "$BODY_EXTRACT"; then
+    fail "capture_extra_headers=F semantics failed"
+fi
+
+run_body_case none /fixtures/disable_sensitive_headers.zeek /fixtures/disable_extra_headers.zeek
+assert_json_log "$BODY_LOGS/http.log"
+assert_json_log "$BODY_LOGS/files.log"
+if ! python3 tests/check_body_modes.py none \
+    "$BODY_LOGS/http.log" "$BODY_LOGS/files.log" "$BODY_EXTRACT"; then
+    fail "sensitive headers and extras both disabled semantics failed"
+fi
+
+section "Invalid body_store_prefix is rejected"
+bad_root="$REPO_ROOT/tests/out-body/badprefix"
+rm -rf "$bad_root"
+mkdir -p "$bad_root/logs" "$bad_root/extract"
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$bad_root/logs:/usr/local/zeek/logs" \
+    -v "$bad_root/extract:/usr/local/zeek/extract_files" \
+    "$IMAGE_REF" -r /fixtures/http.pcap nsmbit /fixtures/bad_prefix.zeek \
+    >"$tmpdir/badprefix.out" 2>"$tmpdir/badprefix.err"; then
+    cat "$tmpdir/badprefix.err" >&2
+    fail "Zeek accepted body_store_prefix without a trailing slash"
+else
+    badprefix_rc=$?
+fi
+cat "$tmpdir/badprefix.out" "$tmpdir/badprefix.err"
+printf 'bad prefix exit code: %s\n' "$badprefix_rc"
+
+section "Body extraction limit cutoff"
+run_body_case limit /fixtures/extract_limit.zeek
+assert_json_log "$BODY_LOGS/http.log"
+assert_json_log "$BODY_LOGS/files.log"
+if ! python3 tests/check_body_limit.py \
+    "$BODY_LOGS/http.log" "$BODY_LOGS/files.log" "$BODY_EXTRACT"; then
+    fail "FileExtract cutoff semantics failed"
+fi
+
+section "Body extraction write failure is detectable"
+failure_root="$REPO_ROOT/tests/out-body/failure"
+rm -rf "$failure_root"
+mkdir -p "$failure_root/logs" "$failure_root/readonly"
+failure_stderr="$tmpdir/body-failure.err"
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$failure_root/logs:/usr/local/zeek/logs" \
+    -v "$failure_root/readonly:/readonly-extract:ro" \
+    "$IMAGE_REF" -r /fixtures/http.pcap nsmbit /fixtures/extract_prefix_readonly.zeek \
+    >"$tmpdir/body-failure.out" 2>"$failure_stderr"; then
+    failure_rc=0
+else
+    failure_rc=$?
+fi
+cat "$tmpdir/body-failure.out" "$failure_stderr"
+printf 'body failure run exit code: %s\n' "$failure_rc"
+assert_json_log "$failure_root/logs/http.log"
+assert_json_log "$failure_root/logs/files.log"
+if ! python3 tests/check_body_failure.py \
+    "$failure_root/logs/http.log" "$failure_root/logs/files.log" \
+    "$failure_root/readonly" "$failure_stderr"; then
+    fail "body extraction write failure was not detectable"
+fi
+
+section "Full body matrix (http.log + files.log)"
+baseline_logs="$REPO_ROOT/tests/out-body/baseline/logs"
+baseline_extract="$REPO_ROOT/tests/out-body/baseline/extract"
+if ! python3 tests/check_body_matrix.py \
+    "$baseline_logs/http.log" "$baseline_logs/files.log" "$baseline_extract"; then
+    fail "full HTTP body extraction matrix failed"
+fi
+
+# 12. Print the evidence needed to review this run from the CI log.
 section "Evidence"
 docker image ls "$IMAGE"
 printf 'image ID (both tags): %s\n' "$version_id"
@@ -475,6 +633,12 @@ printf 'phase1 http.log contents:\n'
 cat "$phase1_http_log"
 printf 'phase1 conn.log contents:\n'
 cat "$phase1_conn_log"
+printf 'body baseline files.log record count: %s\n' \
+    "$(wc -l < "$REPO_ROOT/tests/out-body/baseline/logs/files.log")"
+printf 'body baseline extracted file count: %s\n' \
+    "$(find "$REPO_ROOT/tests/out-body/baseline/extract" -type f | wc -l)"
+printf 'body limit extracted file count: %s\n' \
+    "$(find "$REPO_ROOT/tests/out-body/limit/extract" -type f | wc -l)"
 printf 'loaded scripts of interest:\n'
 grep -F \
     -e "${SITE_DIR}/local.zeek" \
