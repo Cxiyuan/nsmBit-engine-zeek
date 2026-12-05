@@ -498,9 +498,14 @@ printf 'body baseline http.log contents:\n'
 cat "$BODY_LOGS/http.log"
 printf 'body baseline files.log contents:\n'
 cat "$BODY_LOGS/files.log"
-if ! python3 tests/check_body_matrix.py \
+
+section "Configurable MinIO body paths"
+run_body_case minio_paths /fixtures/minio_path.zeek
+assert_json_log "$BODY_LOGS/http.log"
+if ! python3 tests/check_body_matrix.py --http-only \
+    --bucket nsmbit-test-bucket --prefix test/prefix/ \
     "$BODY_LOGS/http.log" "$BODY_LOGS/files.log" "$BODY_EXTRACT"; then
-    fail "full HTTP body extraction matrix failed"
+    fail "configurable MinIO bucket/prefix paths failed"
 fi
 
 section "Body extraction switches"
@@ -560,6 +565,14 @@ if ! python3 tests/check_body_failure.py \
     "$failure_root/logs/http.log" "$failure_root/logs/files.log" \
     "$failure_root/readonly" "$failure_stderr"; then
     fail "body extraction write failure was not detectable"
+fi
+
+section "Full body matrix (http.log + files.log)"
+baseline_logs="$REPO_ROOT/tests/out-body/baseline/logs"
+baseline_extract="$REPO_ROOT/tests/out-body/baseline/extract"
+if ! python3 tests/check_body_matrix.py \
+    "$baseline_logs/http.log" "$baseline_logs/files.log" "$baseline_extract"; then
+    fail "full HTTP body extraction matrix failed"
 fi
 
 # 12. Print the evidence needed to review this run from the CI log.
