@@ -174,6 +174,14 @@ redef record HTTP::Info += {
     set_cookie:     string &log &optional;
     # Raw Authorization request header value. Not parsed or redacted.
     authorization:  string &log &optional;
+    # Raw Content-Encoding request/response header value(s), joined with ", ".
+    # Zeek decompresses gzip/deflate before file extraction, so the extract
+    # file holds the decompressed body for those values. For br/zstd/other
+    # unsupported values the extract file holds the original compressed bytes
+    # and downstream must decode using this field. The header is recorded
+    # as-is; no filtering or decoding decision is made here.
+    req_content_encoding:  string &log &optional;
+    resp_content_encoding: string &log &optional;
     # File fuid of the request/response entity body. This is the first entry
     # of orig_fuids/resp_fuids (the top-level entity); orig_fuids/resp_fuids
     # keep the complete list for multipart/nested files. Flink reads the body
@@ -232,6 +240,16 @@ event http_header(c: connection, is_orig: bool, name: string, value: string) &pr
                 c$http?$set_cookie, c$http?$set_cookie ? c$http$set_cookie : "",
                 value, max_sensitive_header_bytes);
 
+        # Response Content-Encoding is metadata for interpreting the extracted
+        # body, so it is always captured (not gated by the sensitive switch).
+        if ( name == "CONTENT-ENCODING" )
+            {
+            if ( c$http?$resp_content_encoding )
+                c$http$resp_content_encoding = fmt("%s, %s", c$http$resp_content_encoding, value);
+            else
+                c$http$resp_content_encoding = value;
+            }
+
         if ( name != "CONTENT-TYPE" )
             return;
 
@@ -289,6 +307,13 @@ event http_header(c: connection, is_orig: bool, name: string, value: string) &pr
             c$http$orig_content_type = fmt("%s, %s", c$http$orig_content_type, value);
         else
             c$http$orig_content_type = value;
+        }
+    else if ( name == "CONTENT-ENCODING" )
+        {
+        if ( c$http?$req_content_encoding )
+            c$http$req_content_encoding = fmt("%s, %s", c$http$req_content_encoding, value);
+        else
+            c$http$req_content_encoding = value;
         }
     else if ( name == "UPGRADE" )
         {
