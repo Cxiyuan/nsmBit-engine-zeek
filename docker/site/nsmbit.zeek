@@ -36,3 +36,11 @@ event zeek_init() &priority=-100000
     Log::disable_stream(Notice::LOG);
     Log::disable_stream(Notice::ALARM_LOG);
     }
+
+# Close the unconditional email path in Notice::notice: even if a custom
+# action or a pre-populated email_dest is present, no mail is sent.
+hook Notice::notice(n: Notice::Info) &priority=100000
+    {
+    for ( dest in n$email_dest )
+        delete n$email_dest[dest];
+    }
