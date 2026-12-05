@@ -11,7 +11,16 @@ LABEL org.opencontainers.image.title="engine-zeek" \
       org.opencontainers.image.description="nsmBit Zeek analysis engine image based on the official Zeek ${ZEEK_VERSION}" \
       org.opencontainers.image.source="https://github.com/Cxiyuan/nsmBit-engine-zeek" \
       org.opencontainers.image.base.name="docker.io/zeek/zeek:${ZEEK_VERSION}" \
-      org.opencontainers.image.base.digest="${ZEEK_DIGEST}"
+      org.opencontainers.image.base.digest="${ZEEK_DIGEST}" \
+      org.nsmbit.notice-suppression="enabled" \
+      org.nsmbit.notice-suppression.scope="notice-framework-only"
+
+# Temporary runtime marker: set while the notice-suppression block in
+# docker/site/nsmbit.zeek is active, so operators can tell "notices suppressed"
+# apart from "no events occurred" via docker inspect / the container env. When
+# the suppression block is removed, this ENV and the two org.nsmbit labels
+# above must be removed in the same change.
+ENV NSMBIT_NOTICE_SUPPRESSION=enabled
 
 # Zeek writes its logs to the process working directory. Prepare a dedicated
 # logs directory so deployments can mount a volume there for persistence.
