@@ -170,7 +170,7 @@ SENSITIVE_RESPONSE_BODY = repeat_to_length(
     b"nsmbit-sensitive-response-body-0123456789abcdef", SENSITIVE_RESPONSE_LENGTH
 )
 SENSITIVE_COOKIE_VALUES = ("session=alpha; theme=dark", "tracking=beta")
-SENSITIVE_AUTHORIZATION_VALUES = ("Bearer token-one", "Basic dXNlcjpwYXNz")
+SENSITIVE_AUTHORIZATION_VALUES = ("Auth-Scheme alpha-value", "Auth-Scheme beta-value")
 SENSITIVE_SET_COOKIE_VALUES = ("alpha=one; Path=/", "beta=two; HttpOnly")
 BINARY_REQUEST_BODY = (
     bytes([0x00, 0xFF, 0x01]) + b"nsmbit-binary-body" + bytes([0x80, 0x81, 0xFE, 0xFD])
