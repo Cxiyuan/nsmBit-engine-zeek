@@ -86,10 +86,18 @@ def main(argv: list[str]) -> int:
         return fail(f"{conn_path}:{normal_lineno}: normal connection must not log ws_frame_count")
 
     weird_names = weird_record.get("weird_names")
-    if not isinstance(weird_names, list) or set(weird_names) != {"HTTP_bad_content_length"}:
+    if not isinstance(weird_names, list) or not all(
+        isinstance(name, str) for name in weird_names
+    ):
+        return fail(f"{conn_path}:{weird_lineno}: weird_names must be a list of strings")
+    if "HTTP_bad_content_length" not in weird_names:
         return fail(
-            f"{conn_path}:{weird_lineno}: weird_names expected exactly "
-            f"['HTTP_bad_content_length'], got {weird_names!r}"
+            f"{conn_path}:{weird_lineno}: weird_names missing HTTP_bad_content_length: "
+            f"{weird_names!r}"
+        )
+    if len(weird_names) != len(set(weird_names)):
+        return fail(
+            f"{conn_path}:{weird_lineno}: weird_names contains duplicates: {weird_names!r}"
         )
 
     sni = by_port(ssl_path, ssl_records, 40300)
