@@ -58,9 +58,14 @@ redef HTTP::max_uncompressed_size = 0;
 # files.log.extracted is relative to this prefix.
 redef FileExtract::prefix = "/usr/local/zeek/extract_files/";
 
-# Raw sensitive headers are on by default (user-approved), but can be turned
-# off independently from body extraction.
+# Raw sensitive headers (Cookie/Set-Cookie/Authorization/Proxy-Authorization)
+# are on by default (user-approved) and can be turned off independently from
+# body extraction. Turning this off does NOT disable extras; use
+# capture_extra_headers=F for that.
 const capture_sensitive_http: bool = T &redef;
+# Unknown/unlisted headers into req_extra_headers/resp_extra_headers. Disabled
+# independently of capture_sensitive_http.
+const capture_extra_headers: bool = T &redef;
 # Extract complete HTTP bodies. Keep T for the full-traffic data-source model.
 const extract_http_bodies: bool = T &redef;
 
@@ -74,6 +79,26 @@ const extract_http_bodies: bool = T &redef;
 # env/Secrets only.
 const body_store_bucket: string = "nsmbit-bodies" &redef;
 const body_store_prefix: string = "bodies/" &redef;
+
+# Validate the object-path contract at startup. The uploader uses the same
+# bucket/prefix; a malformed prefix would produce paths no uploader can match.
+# An empty prefix is allowed (bucket root), matching the uploader's S3_PREFIX
+# validation; any non-empty prefix must end with "/".
+event zeek_init() &priority=0
+    {
+    if ( |body_store_bucket| == 0 )
+        {
+        Reporter::error("body_store_bucket must not be empty");
+        terminate();
+        return;
+        }
+    if ( |body_store_prefix| > 0 &&
+         sub_bytes(body_store_prefix, |body_store_prefix|, 1) != "/" )
+        {
+        Reporter::error("body_store_prefix must end with '/' and match the uploader S3_PREFIX");
+        terminate();
+        }
+    }
 
 # The data contract is "many logs, one row per protocol detail, joined
 # downstream by uid/flow". Keep connection- and link-layer context in conn.log
@@ -193,32 +218,40 @@ redef record HTTP::Info += {
     # as-is; no filtering or decoding decision is made here.
     req_content_encoding:  string &log &optional;
     resp_content_encoding: string &log &optional;
-    # File fuid of the request/response entity body. This is the first entry
-    # of orig_fuids/resp_fuids (the top-level entity); orig_fuids/resp_fuids
-    # keep the complete list for multipart/nested files. Flink reads the body
-    # from FileExtract::prefix + files.log.extracted for this fuid.
-    req_body_fuid:  string &log &optional;
-    resp_body_fuid: string &log &optional;
-    # Full entity body length, matching request_body_len/response_body_len.
+    # Body file references. req_body_fuids/resp_body_fuids are aligned with
+    # the stock orig_fuids/resp_fuids lists (multipart/multiple files
+    # included). The single req_body_fuid/resp_body_fuid fields are set ONLY
+    # when exactly one fuid exists; for multiple files consumers MUST use the
+    # vector or orig_fuids/resp_fuids.
+    req_body_fuids:  vector of string &log &optional;
+    resp_body_fuids: vector of string &log &optional;
+    req_body_fuid:   string &log &optional;
+    resp_body_fuid:  string &log &optional;
+    # Aggregate HTTP entity body length, matching request_body_len/
+    # response_body_len. It is NOT the size of a single part in a multipart
+    # body; use the per-fuid files.log entry for individual file sizes.
     req_body_size:  count &log &optional;
     resp_body_size: count &log &optional;
     # Body reference status as known when http.log is written:
-    #   ref            - fuid present; final status is in files.log
-    #   no_body        - entity had no body
-    #   extract_failed - body length > 0 but no fuid was assigned
+    #   ref                 - fuid(s) present; final status is in files.log
+    #   no_body             - entity had no body
+    #   extract_failed      - body length > 0 but no fuid was assigned
+    #   extraction_disabled - extract_http_bodies=F; no fuid/path emitted
     # Downstream MUST resolve "ref" against files.log: a missing extracted
     # file, a size mismatch, or a sha256 mismatch is an extraction error, not
     # "no body". Files.log extracted_cutoff=true is a known gap (deployment
     # re-imposed a limit); it is never silent.
     req_body_status:  string &log &optional;
     resp_body_status: string &log &optional;
-    # Object-store path of the extracted body:
+    # Object-store paths aligned with req_body_fuids/resp_body_fuids:
     #   s3://<body_store_bucket>/<body_store_prefix><fuid>
-    # Set only when the entity has a body and a fuid. The uploader sidecar
-    # uploads asynchronously, so the object may not exist yet when http.log is
-    # read; consumers must retry. The path is omitted for no-body entities.
-    req_body_minio_path:  string &log &optional;
-    resp_body_minio_path: string &log &optional;
+    # The single req_body_minio_path/resp_body_minio_path is set ONLY when
+    # exactly one fuid exists. Multi-file bodies use the vector. Paths are
+    # omitted for no-body entities and when extraction is disabled.
+    req_body_minio_paths:  vector of string &log &optional;
+    resp_body_minio_paths: vector of string &log &optional;
+    req_body_minio_path:   string &log &optional;
+    resp_body_minio_path:  string &log &optional;
 
     # Standard/common top-level request headers. Names are direction-prefixed
     # so request and response headers that share a name (Cache-Control,
@@ -305,11 +338,14 @@ redef record HTTP::Info += {
     resp_x_xss_protection:                string &log &optional;
     resp_sec_websocket_accept:            string &log &optional;
 
-    # Unknown/unlisted top-level headers. Zeek 9.0.1 cannot log table values,
-    # so these are logged as a vector of "Original-Name: value" entries
-    # (split at the first ": "). The key keeps the original case (falling back
-    # to the upper-case name); repeated same-name values are merged into one
-    # entry with ", ". The vector is unset when no unknown header was seen.
+    # Unknown/unlisted top-level headers. Only populated when
+    # capture_extra_headers=T. Zeek 9.0.1 cannot log table values, so these
+    # are logged as a vector of "Original-Name: value" entries (split at the
+    # first ": "). The key keeps the original case (falling back to the
+    # upper-case name); repeated same-name values are merged into one entry
+    # with ", ". The vector is unset when no unknown header was seen. The
+    # total header block is naturally bounded by MIME::max_header_bytes
+    # (64 KiB stock default); no additional per-entry cap is applied.
     req_extra_headers:  vector of string &log &optional;
     resp_extra_headers: vector of string &log &optional;
 };
@@ -550,8 +586,9 @@ event http_header(c: connection, is_orig: bool, original_name: string, name: str
                     c$http?$req_pragma ? c$http$req_pragma : "", value);
                 break;
             case "PROXY-AUTHORIZATION":
-                c$http$req_proxy_authorization = append_header_value(c$http?$req_proxy_authorization,
-                    c$http?$req_proxy_authorization ? c$http$req_proxy_authorization : "", value);
+                if ( capture_sensitive_http )
+                    c$http$req_proxy_authorization = append_header_value(c$http?$req_proxy_authorization,
+                        c$http?$req_proxy_authorization ? c$http$req_proxy_authorization : "", value);
                 break;
             case "RANGE":
                 c$http$req_range = append_header_value(c$http?$req_range,
@@ -635,7 +672,7 @@ event http_header(c: connection, is_orig: bool, original_name: string, name: str
                     c$http?$req_sec_websocket_extensions ? c$http$req_sec_websocket_extensions : "", value);
                 break;
             default:
-                if ( name !in handled_headers )
+                if ( capture_extra_headers && name !in handled_headers )
                     {
                     local req_extra_key = |original_name| > 0 ? original_name : name;
                     if ( ! c$http?$req_extra_headers )
@@ -820,7 +857,7 @@ event http_header(c: connection, is_orig: bool, original_name: string, name: str
                     c$http?$resp_sec_websocket_accept ? c$http$resp_sec_websocket_accept : "", value);
                 break;
             default:
-                if ( name !in handled_headers )
+                if ( capture_extra_headers && name !in handled_headers )
                     {
                     local resp_extra_key = |original_name| > 0 ? original_name : name;
                     if ( ! c$http?$resp_extra_headers )
@@ -843,40 +880,60 @@ event http_message_done(c: connection, is_orig: bool, stat: http_message_stat) &
     if ( is_orig )
         {
         c$http$req_body_size = stat$body_length;
-        if ( c$http?$orig_fuids && |c$http$orig_fuids| > 0 )
+        if ( ! extract_http_bodies )
+            c$http$req_body_status = "extraction_disabled";
+        else if ( stat$body_length == 0 )
+            c$http$req_body_status = "no_body";
+        else if ( c$http?$orig_fuids && |c$http$orig_fuids| > 0 )
             {
-            c$http$req_body_fuid = c$http$orig_fuids[0];
-            if ( stat$body_length > 0 )
+            c$http$req_body_fuids = c$http$orig_fuids;
+            local req_paths: vector of string = vector();
+            local req_i: count = 0;
+            while ( req_i < |c$http$orig_fuids| )
                 {
-                c$http$req_body_status = "ref";
-                c$http$req_body_minio_path =
-                    fmt("s3://%s/%s%s", body_store_bucket, body_store_prefix,
-                        c$http$orig_fuids[0]);
+                req_paths += fmt("s3://%s/%s%s", body_store_bucket,
+                    body_store_prefix, c$http$orig_fuids[req_i]);
+                ++req_i;
                 }
-            else
-                c$http$req_body_status = "no_body";
+            c$http$req_body_minio_paths = req_paths;
+            if ( |c$http$orig_fuids| == 1 )
+                {
+                c$http$req_body_fuid = c$http$orig_fuids[0];
+                c$http$req_body_minio_path = req_paths[0];
+                }
+            c$http$req_body_status = "ref";
             }
         else
-            c$http$req_body_status = stat$body_length == 0 ? "no_body" : "extract_failed";
+            c$http$req_body_status = "extract_failed";
         }
     else
         {
         c$http$resp_body_size = stat$body_length;
-        if ( c$http?$resp_fuids && |c$http$resp_fuids| > 0 )
+        if ( ! extract_http_bodies )
+            c$http$resp_body_status = "extraction_disabled";
+        else if ( stat$body_length == 0 )
+            c$http$resp_body_status = "no_body";
+        else if ( c$http?$resp_fuids && |c$http$resp_fuids| > 0 )
             {
-            c$http$resp_body_fuid = c$http$resp_fuids[0];
-            if ( stat$body_length > 0 )
+            c$http$resp_body_fuids = c$http$resp_fuids;
+            local resp_paths: vector of string = vector();
+            local resp_i: count = 0;
+            while ( resp_i < |c$http$resp_fuids| )
                 {
-                c$http$resp_body_status = "ref";
-                c$http$resp_body_minio_path =
-                    fmt("s3://%s/%s%s", body_store_bucket, body_store_prefix,
-                        c$http$resp_fuids[0]);
+                resp_paths += fmt("s3://%s/%s%s", body_store_bucket,
+                    body_store_prefix, c$http$resp_fuids[resp_i]);
+                ++resp_i;
                 }
-            else
-                c$http$resp_body_status = "no_body";
+            c$http$resp_body_minio_paths = resp_paths;
+            if ( |c$http$resp_fuids| == 1 )
+                {
+                c$http$resp_body_fuid = c$http$resp_fuids[0];
+                c$http$resp_body_minio_path = resp_paths[0];
+                }
+            c$http$resp_body_status = "ref";
             }
         else
-            c$http$resp_body_status = stat$body_length == 0 ? "no_body" : "extract_failed";
+            c$http$resp_body_status = "extract_failed";
         }
     }
 
