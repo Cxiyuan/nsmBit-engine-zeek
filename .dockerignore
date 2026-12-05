@@ -1,0 +1,6 @@
+.git
+.github
+ci.sh
+tests
+*.md
+Makefile
