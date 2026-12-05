@@ -10,7 +10,11 @@ Connections to 192.0.2.20:80:
   * 192.0.2.10:40004 sends /keepalive-1 then /keepalive-2 on one connection
     (20ms and 30ms reply latencies respectively);
   * 192.0.2.10:40005 sends an HTTP/1.0 request to /version-probe and gets an
-    HTTP/1.1 response.
+    HTTP/1.1 response;
+  * 192.0.2.10:40006 POSTs /sensitive with raw cookie/authorization headers,
+    a 5000-byte request body, two Set-Cookie headers and a 3000-byte response
+    body;
+  * 192.0.2.10:40007 POSTs /binary with non-UTF-8 request-body bytes.
 
 Only the Python standard library is used. IPv4/TCP checksums and sequence
 numbers are computed so Zeek accepts the packets without -C.
@@ -148,6 +152,68 @@ VERSION_REQUEST = (
     b"User-Agent: nsmbit-test\r\n"
     b"\r\n"
 )
+
+# Phase 2 sensitive HTTP material. The bodies and header values are shared
+# with the checkers so they can assert exact bytes without duplicating values.
+def repeat_to_length(seed: bytes, length: int) -> bytes:
+    if not seed:
+        raise ValueError("seed must be non-empty")
+    return (seed * ((length // len(seed)) + 1))[:length]
+
+
+SENSITIVE_REQUEST_LENGTH = 5000
+SENSITIVE_RESPONSE_LENGTH = 3000
+SENSITIVE_REQUEST_BODY = repeat_to_length(
+    b"nsmbit-sensitive-request-body-0123456789ABCDEF", SENSITIVE_REQUEST_LENGTH
+)
+SENSITIVE_RESPONSE_BODY = repeat_to_length(
+    b"nsmbit-sensitive-response-body-0123456789abcdef", SENSITIVE_RESPONSE_LENGTH
+)
+SENSITIVE_COOKIE_VALUES = ("session=alpha; theme=dark", "tracking=beta")
+SENSITIVE_AUTHORIZATION_VALUES = ("Bearer token-one", "Basic dXNlcjpwYXNz")
+SENSITIVE_SET_COOKIE_VALUES = ("alpha=one; Path=/", "beta=two; HttpOnly")
+BINARY_REQUEST_BODY = (
+    bytes([0x00, 0xFF, 0x01]) + b"nsmbit-binary-body" + bytes([0x80, 0x81, 0xFE, 0xFD])
+)
+
+
+def sensitive_request() -> bytes:
+    headers = [
+        "POST /sensitive HTTP/1.1",
+        "Host: example.test",
+        "User-Agent: nsmbit-test",
+        f"Cookie: {SENSITIVE_COOKIE_VALUES[0]}",
+        f"Cookie: {SENSITIVE_COOKIE_VALUES[1]}",
+        f"Authorization: {SENSITIVE_AUTHORIZATION_VALUES[0]}",
+        f"Authorization: {SENSITIVE_AUTHORIZATION_VALUES[1]}",
+        "Content-Type: application/x-www-form-urlencoded",
+        f"Content-Length: {len(SENSITIVE_REQUEST_BODY)}",
+    ]
+    return ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + SENSITIVE_REQUEST_BODY
+
+
+def sensitive_response() -> bytes:
+    headers = [
+        "HTTP/1.1 200 OK",
+        "Content-Type: text/plain",
+        f"Content-Length: {len(SENSITIVE_RESPONSE_BODY)}",
+        f"Set-Cookie: {SENSITIVE_SET_COOKIE_VALUES[0]}",
+        f"Set-Cookie: {SENSITIVE_SET_COOKIE_VALUES[1]}",
+        "Connection: close",
+    ]
+    return ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + SENSITIVE_RESPONSE_BODY
+
+
+def binary_request() -> bytes:
+    headers = [
+        "POST /binary HTTP/1.1",
+        "Host: example.test",
+        "User-Agent: nsmbit-test",
+        "Content-Type: application/octet-stream",
+        f"Content-Length: {len(BINARY_REQUEST_BODY)}",
+        "Connection: close",
+    ]
+    return ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + BINARY_REQUEST_BODY
 
 # Per-packet timestamp deltas in microseconds.
 NORMAL_DELTAS_US = [
@@ -300,6 +366,8 @@ def build_pcap() -> tuple[bytes, int, int]:
             2,
         ),
         (connection_frames(40005, 6000, 15000, VERSION_REQUEST, RESPONSE), NORMAL_DELTAS_US, 1),
+        (connection_frames(40006, 7000, 17000, sensitive_request(), sensitive_response()), NORMAL_DELTAS_US, 1),
+        (connection_frames(40007, 8000, 19000, binary_request(), RESPONSE), NORMAL_DELTAS_US, 1),
     ]
 
     packets = []

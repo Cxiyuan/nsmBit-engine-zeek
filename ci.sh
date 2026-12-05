@@ -357,10 +357,9 @@ if ! python3 tests/check_conn_log.py "$suppressed_conn_log"; then
     fail "suppressed-run conn.log is not the expected JSON connection record"
 fi
 
-# 9. HTTP X-Forwarded-For: a deterministic HTTP pcap with two XFF headers on
-#    one request and no XFF on a second connection. The checker asserts the
-#    exact joined value and that the non-XFF request has no xff field.
-section "Generate HTTP X-Forwarded-For pcap fixture"
+# 9. HTTP pcap: XFF, Phase 1 enrichment and Phase 2 sensitive material are all
+#    built by the same deterministic generator.
+section "Generate HTTP pcap fixture"
 python3 tests/fixtures/make_http_pcap.py tests/fixtures/http.pcap
 [ -s tests/fixtures/http.pcap ] || fail "tests/fixtures/http.pcap is empty"
 
@@ -446,7 +445,91 @@ if ! python3 tests/check_conn_phase1.py "$phase1_http_log" "$phase1_conn_log"; t
     fail "conn.log does not contain the expected Phase 1 connection context fields"
 fi
 
-# 11. Print the evidence needed to review this run from the CI log.
+# 11. Phase 2 raw sensitive HTTP fields and files.log hashes/entropy.
+section "Run Zeek against HTTP pcap with sensitive capture enabled"
+phase2_out="$REPO_ROOT/tests/out-phase2"
+rm -rf "$phase2_out"
+mkdir -p "$phase2_out"
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$phase2_out:/usr/local/zeek/logs" \
+    "$IMAGE_REF" -r /fixtures/http.pcap nsmbit \
+    >"$tmpdir/phase2.out" 2>"$tmpdir/phase2.err"; then
+    :
+else
+    phase2_rc=$?
+    cat "$tmpdir/phase2.out" "$tmpdir/phase2.err" >&2
+    fail "Phase 2 sensitive run exited with code ${phase2_rc}"
+fi
+cat "$tmpdir/phase2.out" "$tmpdir/phase2.err"
+
+phase2_http_log="$phase2_out/http.log"
+phase2_files_log="$phase2_out/files.log"
+for log_file in "$phase2_http_log" "$phase2_files_log"; do
+    log_name="$(basename "$log_file")"
+    if [ ! -f "$log_file" ]; then
+        ls -la "$phase2_out" >&2
+        fail "${log_name} was not created in the mounted log directory"
+    fi
+    [ -s "$log_file" ] || fail "${log_name} is empty"
+    first_line="$(awk 'NF { print; exit }' "$log_file")"
+    [ -n "$first_line" ] || fail "${log_name} has no non-empty lines"
+    if [[ "$first_line" != "{"* ]]; then
+        printf '%s\n' "$first_line" >&2
+        fail "${log_name} is not JSON: first non-empty line does not start with '{'"
+    fi
+done
+if ! python3 tests/check_http_sensitive.py "$phase2_http_log"; then
+    fail "http.log does not contain the expected raw sensitive HTTP fields"
+fi
+if ! python3 tests/check_files_phase2.py "$phase2_http_log" "$phase2_files_log"; then
+    fail "files.log does not contain the expected sha256/entropy for the sensitive bodies"
+fi
+
+section "Run Zeek with sensitive capture disabled"
+phase2_disabled_out="$REPO_ROOT/tests/out-phase2-disabled"
+rm -rf "$phase2_disabled_out"
+mkdir -p "$phase2_disabled_out"
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$phase2_disabled_out:/usr/local/zeek/logs" \
+    "$IMAGE_REF" -r /fixtures/http.pcap nsmbit /fixtures/local_nets.zeek /fixtures/disable_sensitive.zeek \
+    >"$tmpdir/phase2-disabled.out" 2>"$tmpdir/phase2-disabled.err"; then
+    :
+else
+    phase2_disabled_rc=$?
+    cat "$tmpdir/phase2-disabled.out" "$tmpdir/phase2-disabled.err" >&2
+    fail "Phase 2 disabled run exited with code ${phase2_disabled_rc}"
+fi
+cat "$tmpdir/phase2-disabled.out" "$tmpdir/phase2-disabled.err"
+
+phase2_disabled_http_log="$phase2_disabled_out/http.log"
+phase2_disabled_conn_log="$phase2_disabled_out/conn.log"
+for log_file in "$phase2_disabled_http_log" "$phase2_disabled_conn_log"; do
+    log_name="$(basename "$log_file")"
+    if [ ! -f "$log_file" ]; then
+        ls -la "$phase2_disabled_out" >&2
+        fail "${log_name} was not created in the disabled run"
+    fi
+    [ -s "$log_file" ] || fail "${log_name} is empty in the disabled run"
+    first_line="$(awk 'NF { print; exit }' "$log_file")"
+    [ -n "$first_line" ] || fail "${log_name} has no non-empty lines in the disabled run"
+    if [[ "$first_line" != "{"* ]]; then
+        printf '%s\n' "$first_line" >&2
+        fail "${log_name} is not JSON in the disabled run"
+    fi
+done
+if ! python3 tests/check_http_sensitive_disabled.py "$phase2_disabled_http_log"; then
+    fail "http.log still contains sensitive fields when capture_sensitive_http=F"
+fi
+if ! python3 tests/check_http_phase1.py "$phase2_disabled_http_log"; then
+    fail "Phase 1 fields are not normal when sensitive capture is disabled"
+fi
+if ! python3 tests/check_conn_phase1.py "$phase2_disabled_http_log" "$phase2_disabled_conn_log"; then
+    fail "conn.log context fields are not normal when sensitive capture is disabled"
+fi
+
+# 12. Print the evidence needed to review this run from the CI log.
 section "Evidence"
 docker image ls "$IMAGE"
 printf 'image ID (both tags): %s\n' "$version_id"
@@ -475,6 +558,11 @@ printf 'phase1 http.log contents:\n'
 cat "$phase1_http_log"
 printf 'phase1 conn.log contents:\n'
 cat "$phase1_conn_log"
+printf 'phase2 http.log /binary record:\n'
+grep -F '"uri":"/binary"' "$phase2_http_log"
+printf 'phase2 files.log record count: %s\n' "$(wc -l < "$phase2_files_log")"
+printf 'phase2 disabled http.log /sensitive record:\n'
+grep -F '"uri":"/sensitive"' "$phase2_disabled_http_log"
 printf 'loaded scripts of interest:\n'
 grep -F \
     -e "${SITE_DIR}/local.zeek" \
