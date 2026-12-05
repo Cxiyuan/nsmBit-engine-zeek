@@ -397,7 +397,56 @@ if ! python3 tests/check_http_xff.py "$http_log"; then
     fail "http.log does not contain the expected X-Forwarded-For field values"
 fi
 
-# 10. Print the evidence needed to review this run from the CI log.
+# 10. Phase 1 HTTP enrichment: the /phase1 transaction exercises the new
+#     http.log fields, while local_nets.zeek makes only the client address
+#     local so conn.log local_orig/local_resp are independently observable.
+section "Run Zeek against HTTP pcap with Phase 1 site nets"
+phase1_out="$REPO_ROOT/tests/out-phase1"
+rm -rf "$phase1_out"
+mkdir -p "$phase1_out"
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$phase1_out:/usr/local/zeek/logs" \
+    "$IMAGE_REF" -r /fixtures/http.pcap nsmbit /fixtures/local_nets.zeek \
+    >"$tmpdir/phase1.out" 2>"$tmpdir/phase1.err"; then
+    :
+else
+    phase1_rc=$?
+    cat "$tmpdir/phase1.out" "$tmpdir/phase1.err" >&2
+    fail "Phase 1 HTTP enrichment run exited with code ${phase1_rc}"
+fi
+cat "$tmpdir/phase1.out" "$tmpdir/phase1.err"
+
+phase1_http_log="$phase1_out/http.log"
+phase1_conn_log="$phase1_out/conn.log"
+for log_file in "$phase1_http_log" "$phase1_conn_log"; do
+    log_name="$(basename "$log_file")"
+    if [ ! -f "$log_file" ]; then
+        ls -la "$phase1_out" >&2
+        fail "${log_name} was not created in the mounted log directory"
+    fi
+    [ -s "$log_file" ] || fail "${log_name} is empty"
+    first_line="$(awk 'NF { print; exit }' "$log_file")"
+    [ -n "$first_line" ] || fail "${log_name} has no non-empty lines"
+    if [[ "$first_line" != "{"* ]]; then
+        printf '%s\n' "$first_line" >&2
+        fail "${log_name} is not JSON: first non-empty line does not start with '{'"
+    fi
+done
+if ! python3 tests/check_http_phase1.py "$phase1_http_log"; then
+    fail "http.log does not contain the expected Phase 1 enrichment fields"
+fi
+if ! python3 tests/check_http_header_cap.py "$phase1_http_log"; then
+    fail "http.log header_order does not enforce the 64-entry cap"
+fi
+if ! python3 tests/check_http_keepalive.py "$phase1_http_log"; then
+    fail "http.log keep-alive transactions do not have independent enrichment fields"
+fi
+if ! python3 tests/check_conn_phase1.py "$phase1_http_log" "$phase1_conn_log"; then
+    fail "conn.log does not contain the expected Phase 1 connection context fields"
+fi
+
+# 11. Print the evidence needed to review this run from the CI log.
 section "Evidence"
 docker image ls "$IMAGE"
 printf 'image ID (both tags): %s\n' "$version_id"
@@ -422,6 +471,10 @@ printf 'suppressed conn.log contents:\n'
 cat "$suppressed_conn_log"
 printf 'http.log contents:\n'
 cat "$http_log"
+printf 'phase1 http.log contents:\n'
+cat "$phase1_http_log"
+printf 'phase1 conn.log contents:\n'
+cat "$phase1_conn_log"
 printf 'loaded scripts of interest:\n'
 grep -F \
     -e "${SITE_DIR}/local.zeek" \

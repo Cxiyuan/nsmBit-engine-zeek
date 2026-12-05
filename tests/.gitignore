@@ -3,5 +3,6 @@ out/
 out-control/
 out-suppressed/
 out-http/
+out-phase1/
 fixtures/minimal.pcap
 fixtures/http.pcap
