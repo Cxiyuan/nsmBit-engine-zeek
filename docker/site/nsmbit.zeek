@@ -13,7 +13,56 @@
 # analyzer itself is a built-in file analyzer (Files::ANALYZER_ENTROPY), no
 # entropy policy needs to be loaded.
 @load base/frameworks/files
+# File extraction framework: writes complete HTTP entity bodies to
+# FileExtract::prefix and adds extracted/extracted_size/extracted_cutoff to
+# files.log.
+@load base/files/extract
 @load policy/tuning/json-logs.zeek
+
+# Phase 2: full HTTP body extraction.
+#
+# engine-zeek is a pure full-traffic data source. It must not judge which
+# bodies matter, and it must not drop, skip, or truncate body bytes by
+# Content-Type or value: bytes discarded here cannot be recovered downstream.
+# Every HTTP entity body (static JS/CSS/images/fonts/video, uploads, multipart
+# parts, binaries, serialized objects) is extracted in full to its own file.
+# http.log carries only fuid/size/status references; files.log carries
+# sha256/entropy/extracted*; Flink reads the body via
+# FileExtract::prefix + files.log.extracted.
+#
+# Do NOT cap the number of HTTP files per direction. The stock limit of 15
+# files would drop multipart parts and multi-file responses from
+# orig_fuids/resp_fuids. A value of 0 is not usable here (it skips all files),
+# so this uses a large value. Tune it for 1G deployments only after measuring
+# memory and log volume.
+redef HTTP::max_files_orig = 100000;
+redef HTTP::max_files_resp = 100000;
+
+# Extract every HTTP file with no size limit. The stock default_limit is
+# 100MB, which would silently cut large uploads/downloads. 0 means unlimited.
+# Deployments that choose a limit must set FileExtract::default_limit
+# explicitly and accept that files.log extracted_cutoff=true is a known blind
+# spot; truncation must never be silent.
+redef FileExtract::default_limit = 0;
+
+# Disable the gzip/deflate decompression size limit (stock 128MB) so the
+# extracted file is the complete decompressed body; 0 disables the limit.
+# A malicious compressed body can then expand without bound. Disk/CPU
+# protection is the deployment's responsibility (volume quota, retention,
+# cleanup). Set a non-zero value to re-impose a cap, accepting that oversized
+# compressed bodies will be incomplete.
+redef HTTP::max_uncompressed_size = 0;
+
+# Extracted files live on a dedicated volume. Deployments MUST mount a
+# persistent volume here and own its disk quota, retention, and cleanup.
+# files.log.extracted is relative to this prefix.
+redef FileExtract::prefix = "/usr/local/zeek/extract_files/";
+
+# Raw sensitive headers are on by default (user-approved), but can be turned
+# off independently from body extraction.
+const capture_sensitive_http: bool = T &redef;
+# Extract complete HTTP bodies. Keep T for the full-traffic data-source model.
+const extract_http_bodies: bool = T &redef;
 
 # The data contract is "many logs, one row per protocol detail, joined
 # downstream by uid/flow". Keep connection- and link-layer context in conn.log
@@ -104,25 +153,19 @@ redef record HTTP::Info += {
     upgrade:            string  &log &optional;
 };
 
-# Phase 2 http.log enrichment: raw sensitive HTTP material and entity bodies.
+# Phase 2 http.log enrichment: raw sensitive headers and body references.
 #
 # USER-APPROVED RISK (2026-12-05): raw Cookie / Set-Cookie / Authorization
-# header values and raw request/response entity bodies are captured verbatim.
-# These routinely contain live session tokens, credentials, API keys, personal
-# data, and possibly binary or compressed content. Nothing below parses,
-# redacts, or sanitizes them. Deployments that do not accept this exposure MUST
-# turn the capture off:
+# header values are captured verbatim and may contain live session tokens,
+# credentials, API keys, or personal data. Nothing below parses, redacts, or
+# sanitizes them. Deployments that do not accept this exposure MUST disable
+# header capture:
 #
 #   redef capture_sensitive_http = F;
 #
-# The byte caps bound the log volume: a malicious peer cannot make a single
-# http.log record grow past these budgets. Excess bytes are dropped; the stock
-# request_body_len/response_body_len fields still report the full entity
-# length, so truncation is detectable downstream.
-const capture_sensitive_http: bool = T &redef;
+# Body bytes are NOT written to http.log. They are extracted in full to the
+# FileExtract volume; http.log keeps only fuid/size/status references.
 const max_sensitive_header_bytes: count = 8192 &redef;
-const max_req_body_bytes: count = 4096 &redef;
-const max_resp_body_bytes: count = 2048 &redef;
 
 redef record HTTP::Info += {
     # Raw Cookie request header value(s), joined with "\n" in arrival order.
@@ -131,10 +174,25 @@ redef record HTTP::Info += {
     set_cookie:     string &log &optional;
     # Raw Authorization request header value. Not parsed or redacted.
     authorization:  string &log &optional;
-    # Raw request entity bytes, up to max_req_body_bytes.
-    req_body:       string &log &optional;
-    # Raw response entity bytes, up to max_resp_body_bytes.
-    resp_body:      string &log &optional;
+    # File fuid of the request/response entity body. This is the first entry
+    # of orig_fuids/resp_fuids (the top-level entity); orig_fuids/resp_fuids
+    # keep the complete list for multipart/nested files. Flink reads the body
+    # from FileExtract::prefix + files.log.extracted for this fuid.
+    req_body_fuid:  string &log &optional;
+    resp_body_fuid: string &log &optional;
+    # Full entity body length, matching request_body_len/response_body_len.
+    req_body_size:  count &log &optional;
+    resp_body_size: count &log &optional;
+    # Body reference status as known when http.log is written:
+    #   ref            - fuid present; final status is in files.log
+    #   no_body        - entity had no body
+    #   extract_failed - body length > 0 but no fuid was assigned
+    # Downstream MUST resolve "ref" against files.log: a missing extracted
+    # file, a size mismatch, or a sha256 mismatch is an extraction error, not
+    # "no body". Files.log extracted_cutoff=true is a known gap (deployment
+    # re-imposed a limit); it is never silent.
+    req_body_status:  string &log &optional;
+    resp_body_status: string &log &optional;
 };
 
 # Join one more occurrence of a sensitive header onto the value already
@@ -248,36 +306,37 @@ event http_header(c: connection, is_orig: bool, name: string, value: string) &pr
         c$http$header_order += name;
     }
 
-# Capture raw HTTP entity (body) bytes without buffering past the configured
-# caps. http_entity_data is raised per delivered chunk for both directions.
-# The bytes are whatever Zeek's HTTP analyzer delivers (decompressed for
-# gzip/deflate bodies); they may be arbitrary binary or text. Zeek's JSON log
-# writer must therefore be able to encode non-printable/UTF-8-invalid bytes;
-# that encoding behavior is covered by the tester's assertions.
-event http_entity_data(c: connection, is_orig: bool, length: count, data: string) &priority=0
+# Record body references before base HTTP writes http.log at priority -5.
+# base/protocols/http/main.zeek sets request_body_len/response_body_len at
+# priority 5, and http entity files exist (with fuids) by the time a message
+# completes, so both are available here.
+event http_message_done(c: connection, is_orig: bool, stat: http_message_stat) &priority=0
     {
-    if ( ! capture_sensitive_http || ! c?$http )
+    if ( ! c?$http )
         return;
-
-    local limit = is_orig ? max_req_body_bytes : max_resp_body_bytes;
-    local existing = is_orig
-        ? (c$http?$req_body ? c$http$req_body : "")
-        : (c$http?$resp_body ? c$http$resp_body : "");
-
-    local current = |existing|;
-    if ( current >= limit )
-        return;
-
-    # Keep only the bytes that fit in the remaining budget so the in-memory
-    # string never exceeds the cap; drop the rest of this chunk.
-    local room = limit - current;
-    local chunk = |data| > room ? sub_bytes(data, 1, room) : data;
-    local combined = fmt("%s%s", existing, chunk);
 
     if ( is_orig )
-        c$http$req_body = combined;
+        {
+        c$http$req_body_size = stat$body_length;
+        if ( c$http?$orig_fuids && |c$http$orig_fuids| > 0 )
+            {
+            c$http$req_body_fuid = c$http$orig_fuids[0];
+            c$http$req_body_status = stat$body_length == 0 ? "no_body" : "ref";
+            }
+        else
+            c$http$req_body_status = stat$body_length == 0 ? "no_body" : "extract_failed";
+        }
     else
-        c$http$resp_body = combined;
+        {
+        c$http$resp_body_size = stat$body_length;
+        if ( c$http?$resp_fuids && |c$http$resp_fuids| > 0 )
+            {
+            c$http$resp_body_fuid = c$http$resp_fuids[0];
+            c$http$resp_body_status = stat$body_length == 0 ? "no_body" : "ref";
+            }
+        else
+            c$http$resp_body_status = stat$body_length == 0 ? "no_body" : "extract_failed";
+        }
     }
 
 event http_reply(c: connection, version: string, code: count, reason: string) &priority=0
@@ -290,18 +349,31 @@ event http_reply(c: connection, version: string, code: count, reason: string) &p
     c$http$resp_latency = network_time() - c$http$ts;
     }
 
-# files.log enrichment: HTTP entity hashes and entropy, kept out of http.log.
+# files.log enrichment: full HTTP body extraction, hashes, and entropy.
+#
+# FileExtract (loaded above) extracts every HTTP file and adds:
+#   extracted         - relative filename under FileExtract::prefix
+#   extracted_size    - bytes written to disk
+#   extracted_cutoff  - true only if a deployment re-imposed a limit
+# Flink's read path is FileExtract::prefix + files.log.extracted.
 #
 # Files::Info$sha256 already holds the SHA256 of every file, including HTTP
 # request and response bodies, because the stock local.zeek loads
-# policy/frameworks/files/hash-all-files.zeek. No second hash analyzer is added
-# here; downstream joins http.log orig_fuids/resp_fuids to files.log.
+# policy/frameworks/files/hash-all-files.zeek. No second hash analyzer is
+# added here. Base files.log also carries missing_bytes/overflow_bytes/
+# timedout for gap/timeout context.
 #
 # Entropy is enabled only for HTTP-sourced files to avoid the CPU cost of
 # running the entropy analyzer on every file. Files::ANALYZER_ENTROPY is a
 # built-in file analyzer, so this does not load
 # policy/frameworks/files/entropy-test-all-files.zeek (that policy would enable
 # the analyzer for all files).
+#
+# Disk-full or write-failure is not surfaced as a files.log field by the
+# built-in extract analyzer (it only emits a warning). Downstream MUST verify
+# that FileExtract::prefix + extracted exists and that its extracted_size and
+# sha256 match; otherwise mark the body as extraction_error. "No file" must
+# never be treated as "no body".
 redef record Files::Info += {
     # Shannon entropy (bits per byte) of the HTTP entity body.
     entropy: double &log &optional;
@@ -310,9 +382,16 @@ redef record Files::Info += {
 event file_new(f: fa_file) &priority=0
     {
     # f$source is the analyzer component name and is set before file_new is
-    # raised, so "HTTP" identifies HTTP entities (request and response bodies).
+    # raised, so "HTTP" identifies HTTP entities (request and response bodies,
+    # multipart/nested files). Extract every HTTP body regardless of
+    # Content-Type or perceived value; static, binary, serialized, uploads and
+    # multipart parts are all retained.
     if ( f$source == "HTTP" )
+        {
         Files::add_analyzer(f, Files::ANALYZER_ENTROPY);
+        if ( extract_http_bodies )
+            Files::add_analyzer(f, Files::ANALYZER_EXTRACT);
+        }
     }
 
 event file_entropy(f: fa_file, ent: entropy_test_result) &priority=0
