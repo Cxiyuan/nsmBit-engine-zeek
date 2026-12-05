@@ -441,6 +441,9 @@ event http_header(c: connection, is_orig: bool, original_name: string, name: str
                     c$http?$xff ? c$http$xff : "", value);
                 break;
             case "X-REAL-IP":
+                c$http$x_real_ip = append_header_value(c$http?$x_real_ip,
+                    c$http?$x_real_ip ? c$http$x_real_ip : "", value);
+                break;
             case "TRUE-CLIENT-IP":
                 c$http$x_real_ip = append_header_value(c$http?$x_real_ip,
                     c$http?$x_real_ip ? c$http$x_real_ip : "", value);
@@ -634,10 +637,10 @@ event http_header(c: connection, is_orig: bool, original_name: string, name: str
             default:
                 if ( name !in handled_headers )
                     {
-                    local extra_key = |original_name| > 0 ? original_name : name;
+                    local req_extra_key = |original_name| > 0 ? original_name : name;
                     if ( ! c$http?$req_extra_headers )
                         c$http$req_extra_headers = vector();
-                    add_extra_header(c$http$req_extra_headers, extra_key, value);
+                    add_extra_header(c$http$req_extra_headers, req_extra_key, value);
                     }
                 break;
             }
@@ -819,10 +822,10 @@ event http_header(c: connection, is_orig: bool, original_name: string, name: str
             default:
                 if ( name !in handled_headers )
                     {
-                    local extra_key = |original_name| > 0 ? original_name : name;
+                    local resp_extra_key = |original_name| > 0 ? original_name : name;
                     if ( ! c$http?$resp_extra_headers )
                         c$http$resp_extra_headers = vector();
-                    add_extra_header(c$http$resp_extra_headers, extra_key, value);
+                    add_extra_header(c$http$resp_extra_headers, resp_extra_key, value);
                     }
                 break;
             }
