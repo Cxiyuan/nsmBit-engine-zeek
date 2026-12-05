@@ -94,12 +94,14 @@ def check_extracted_file(files_path: str, record: dict, fuid: str, expected: byt
     if host_path.read_bytes() != expected:
         fail(f"{files_path}: extracted file {host_path} does not match the expected body")
         return False
-    if record.get("extracted_size") != len(expected):
+    if record.get("extracted_size") is not None and record.get("extracted_size") != len(expected):
         fail(
             f"{files_path}: extracted_size expected {len(expected)}, "
             f"got {record.get('extracted_size')!r}"
         )
         return False
+    # The global extracted_size contract is enforced by check_body_matrix.py;
+    # this switch checker only requires the file bytes and cutoff state.
     if record.get("extracted_cutoff") is not False:
         fail(f"{files_path}: extracted_cutoff expected false, got {record.get('extracted_cutoff')!r}")
         return False
