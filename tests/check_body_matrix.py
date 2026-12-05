@@ -199,10 +199,10 @@ def check_http_side(path: str, lineno: int, record: dict, case: dict,
 
     if uri == "/multipart":
         orig_fuids = record.get("orig_fuids")
-        if not isinstance(orig_fuids, list) or len(orig_fuids) < 21:
+        if not isinstance(orig_fuids, list) or len(orig_fuids) != 21:
             fail(
-                f"{path}:{lineno}: orig_fuids expected >=21 entries for 20-part multipart, "
-                f"got {orig_fuids!r}"
+                f"{path}:{lineno}: orig_fuids expected 21 part fuids for the 20-part "
+                f"multipart fixture, got {orig_fuids!r}"
             )
             return False
         if record.get("req_body_fuid") != orig_fuids[0]:
@@ -321,12 +321,21 @@ def check_extracted(prefix: str, files_path: str, files_records, fuid: str,
 def check_multipart(http_path: str, files_path: str, files_records, lineno: int,
                     record: dict, extract_root: str) -> bool:
     orig_fuids = record.get("orig_fuids")
-    if not isinstance(orig_fuids, list) or len(orig_fuids) < 21:
-        fail(f"{http_path}:{lineno}: orig_fuids expected >=21 entries, got {orig_fuids!r}")
+    # Zeek's HTTP/MIME analyzers create one file per multipart part; the
+    # aggregate top-level entity is not a file. The fixture has 20 value parts
+    # plus one 4KB file part, so orig_fuids has exactly 21 entries, and
+    # req_body_fuid (orig_fuids[0]) is the first part, not the 5808-byte body.
+    if not isinstance(orig_fuids, list) or len(orig_fuids) != 21:
+        fail(f"{http_path}:{lineno}: orig_fuids expected 21 part fuids, got {orig_fuids!r}")
+        return False
+    if record.get("req_body_fuid") != orig_fuids[0]:
+        fail(
+            f"{http_path}:{lineno}: req_body_fuid must be orig_fuids[0], "
+            f"got {record.get('req_body_fuid')!r} vs {orig_fuids[0]!r}"
+        )
         return False
 
-    expected_hashes = {hashlib.sha256(make_http_pcap.MULTIPART_BODY).hexdigest()}
-    expected_hashes |= {
+    expected_hashes = {
         hashlib.sha256(value).hexdigest() for value in make_http_pcap.MULTIPART_PART_VALUES
     }
     expected_hashes.add(hashlib.sha256(make_http_pcap.MULTIPART_FILE_BODY).hexdigest())
@@ -349,18 +358,40 @@ def check_multipart(http_path: str, files_path: str, files_records, lineno: int,
         if not host_path.is_file():
             fail(f"{files_path}:{files_lineno}: multipart extracted file {host_path} missing")
             return False
-        found_hashes.add(hashlib.sha256(host_path.read_bytes()).hexdigest())
+        data = host_path.read_bytes()
+        if files_record.get("total_bytes") != len(data):
+            fail(
+                f"{files_path}:{files_lineno}: part total_bytes expected {len(data)}, "
+                f"got {files_record.get('total_bytes')!r}"
+            )
+            return False
+        if files_record.get("seen_bytes") != len(data):
+            fail(
+                f"{files_path}:{files_lineno}: part seen_bytes expected {len(data)}, "
+                f"got {files_record.get('seen_bytes')!r}"
+            )
+            return False
+        expected_sha256 = hashlib.sha256(data).hexdigest()
+        if files_record.get("sha256") != expected_sha256:
+            fail(
+                f"{files_path}:{files_lineno}: part sha256 expected {expected_sha256!r}, "
+                f"got {files_record.get('sha256')!r}"
+            )
+            return False
+        found_hashes.add(expected_sha256)
 
-    missing = expected_hashes - found_hashes
-    if missing:
+    if found_hashes != expected_hashes:
+        missing = expected_hashes - found_hashes
+        extra = found_hashes - expected_hashes
         fail(
-            f"{http_path}:{lineno}: multipart extracted hashes missing {sorted(missing)!r} "
-            f"(top-level + 20 parts + file part)"
+            f"{http_path}:{lineno}: multipart part hashes mismatch; "
+            f"missing={sorted(missing)!r}, extra={sorted(extra)!r}"
         )
         return False
     print(
         f"multipart OK: fuid={record.get('req_body_fuid')}, "
-        f"orig_fuids={len(orig_fuids)}, all 22 expected body hashes extracted"
+        f"orig_fuids={len(orig_fuids)} parts, req_body_size="
+        f"{record.get('req_body_size')} (aggregate body not a file)"
     )
     return True
 
@@ -403,7 +434,7 @@ def main(argv: list[str]) -> int:
         req_expected = case["expected_req"]
         resp_expected = case["expected_resp"]
 
-        if req_expected is not None:
+        if req_expected is not None and case["uri"] != "/multipart":
             fuid = record.get("req_body_fuid")
             if not isinstance(fuid, str) or not fuid:
                 return fail(f"{args.http_log}:{lineno}: req_body_fuid missing")
