@@ -9,6 +9,10 @@
 # Explicitly load the base HTTP analyzer so HTTP::Info (and the http_header
 # event used below) is defined even if the stock local.zeek policy changes.
 @load base/protocols/http
+# File analysis framework: Files::Info and Files::add_analyzer. The entropy
+# analyzer itself is a built-in file analyzer (Files::ANALYZER_ENTROPY), no
+# entropy policy needs to be loaded.
+@load base/frameworks/files
 @load policy/tuning/json-logs.zeek
 
 # The data contract is "many logs, one row per protocol detail, joined
@@ -100,6 +104,50 @@ redef record HTTP::Info += {
     upgrade:            string  &log &optional;
 };
 
+# Phase 2 http.log enrichment: raw sensitive HTTP material and entity bodies.
+#
+# USER-APPROVED RISK (2026-12-05): raw Cookie / Set-Cookie / Authorization
+# header values and raw request/response entity bodies are captured verbatim.
+# These routinely contain live session tokens, credentials, API keys, personal
+# data, and possibly binary or compressed content. Nothing below parses,
+# redacts, or sanitizes them. Deployments that do not accept this exposure MUST
+# turn the capture off:
+#
+#   redef capture_sensitive_http = F;
+#
+# The byte caps bound the log volume: a malicious peer cannot make a single
+# http.log record grow past these budgets. Excess bytes are dropped; the stock
+# request_body_len/response_body_len fields still report the full entity
+# length, so truncation is detectable downstream.
+const capture_sensitive_http: bool = T &redef;
+const max_sensitive_header_bytes: count = 8192 &redef;
+const max_req_body_bytes: count = 4096 &redef;
+const max_resp_body_bytes: count = 2048 &redef;
+
+redef record HTTP::Info += {
+    # Raw Cookie request header value(s), joined with "\n" in arrival order.
+    cookie:         string &log &optional;
+    # Raw Set-Cookie response header value(s), joined with "\n".
+    set_cookie:     string &log &optional;
+    # Raw Authorization request header value. Not parsed or redacted.
+    authorization:  string &log &optional;
+    # Raw request entity bytes, up to max_req_body_bytes.
+    req_body:       string &log &optional;
+    # Raw response entity bytes, up to max_resp_body_bytes.
+    resp_body:      string &log &optional;
+};
+
+# Join one more occurrence of a sensitive header onto the value already
+# captured, separated by "\n", and truncate the result at limit bytes.
+function join_sensitive_header(has_existing: bool, existing: string,
+                               value: string, limit: count): string
+    {
+    local joined = has_existing ? fmt("%s\n%s", existing, value) : value;
+    if ( |joined| > limit )
+        return sub_bytes(joined, 1, limit);
+    return joined;
+    }
+
 event http_request(c: connection, method: string, original_URI: string,
                    unescaped_URI: string, version: string) &priority=0
     {
@@ -119,7 +167,13 @@ event http_header(c: connection, is_orig: bool, name: string, value: string) &pr
     # Zeek's HTTP analyzer normalizes header names to upper case.
     if ( ! is_orig )
         {
-        # Response direction: only the response Content-Type is captured.
+        # Response direction: Set-Cookie is captured only when raw sensitive
+        # capture is enabled. Response Content-Type is always captured.
+        if ( capture_sensitive_http && name == "SET-COOKIE" )
+            c$http$set_cookie = join_sensitive_header(
+                c$http?$set_cookie, c$http?$set_cookie ? c$http$set_cookie : "",
+                value, max_sensitive_header_bytes);
+
         if ( name != "CONTENT-TYPE" )
             return;
 
@@ -130,7 +184,19 @@ event http_header(c: connection, is_orig: bool, name: string, value: string) &pr
         return;
         }
 
-    if ( name == "X-FORWARDED-FOR" )
+    if ( capture_sensitive_http && name == "COOKIE" )
+        {
+        c$http$cookie = join_sensitive_header(
+            c$http?$cookie, c$http?$cookie ? c$http$cookie : "",
+            value, max_sensitive_header_bytes);
+        }
+    else if ( capture_sensitive_http && name == "AUTHORIZATION" )
+        {
+        c$http$authorization = join_sensitive_header(
+            c$http?$authorization, c$http?$authorization ? c$http$authorization : "",
+            value, max_sensitive_header_bytes);
+        }
+    else if ( name == "X-FORWARDED-FOR" )
         {
         if ( c$http?$xff )
             c$http$xff = fmt("%s, %s", c$http$xff, value);
@@ -182,6 +248,38 @@ event http_header(c: connection, is_orig: bool, name: string, value: string) &pr
         c$http$header_order += name;
     }
 
+# Capture raw HTTP entity (body) bytes without buffering past the configured
+# caps. http_entity_data is raised per delivered chunk for both directions.
+# The bytes are whatever Zeek's HTTP analyzer delivers (decompressed for
+# gzip/deflate bodies); they may be arbitrary binary or text. Zeek's JSON log
+# writer must therefore be able to encode non-printable/UTF-8-invalid bytes;
+# that encoding behavior is covered by the tester's assertions.
+event http_entity_data(c: connection, is_orig: bool, length: count, data: string) &priority=0
+    {
+    if ( ! capture_sensitive_http || ! c?$http )
+        return;
+
+    local limit = is_orig ? max_req_body_bytes : max_resp_body_bytes;
+    local existing = is_orig
+        ? (c$http?$req_body ? c$http$req_body : "")
+        : (c$http?$resp_body ? c$http$resp_body : "");
+
+    local current = |existing|;
+    if ( current >= limit )
+        return;
+
+    # Keep only the bytes that fit in the remaining budget so the in-memory
+    # string never exceeds the cap; drop the rest of this chunk.
+    local room = limit - current;
+    local chunk = |data| > room ? sub_bytes(data, 1, room) : data;
+    local combined = fmt("%s%s", existing, chunk);
+
+    if ( is_orig )
+        c$http$req_body = combined;
+    else
+        c$http$resp_body = combined;
+    }
+
 event http_reply(c: connection, version: string, code: count, reason: string) &priority=0
     {
     if ( ! c?$http || ! c$http?$ts )
@@ -190,4 +288,36 @@ event http_reply(c: connection, version: string, code: count, reason: string) &p
     # c$http$ts is the start of the matching request, so each transaction on a
     # keep-alive connection gets its own latency.
     c$http$resp_latency = network_time() - c$http$ts;
+    }
+
+# files.log enrichment: HTTP entity hashes and entropy, kept out of http.log.
+#
+# Files::Info$sha256 already holds the SHA256 of every file, including HTTP
+# request and response bodies, because the stock local.zeek loads
+# policy/frameworks/files/hash-all-files.zeek. No second hash analyzer is added
+# here; downstream joins http.log orig_fuids/resp_fuids to files.log.
+#
+# Entropy is enabled only for HTTP-sourced files to avoid the CPU cost of
+# running the entropy analyzer on every file. Files::ANALYZER_ENTROPY is a
+# built-in file analyzer, so this does not load
+# policy/frameworks/files/entropy-test-all-files.zeek (that policy would enable
+# the analyzer for all files).
+redef record Files::Info += {
+    # Shannon entropy (bits per byte) of the HTTP entity body.
+    entropy: double &log &optional;
+};
+
+event file_new(f: fa_file) &priority=0
+    {
+    # f$source is the analyzer component name and is set before file_new is
+    # raised, so "HTTP" identifies HTTP entities (request and response bodies).
+    if ( f$source == "HTTP" )
+        Files::add_analyzer(f, Files::ANALYZER_ENTROPY);
+    }
+
+event file_entropy(f: fa_file, ent: entropy_test_result) &priority=0
+    {
+    if ( ! f?$info )
+        return;
+    f$info$entropy = ent$entropy;
     }
