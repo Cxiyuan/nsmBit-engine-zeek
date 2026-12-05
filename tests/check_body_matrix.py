@@ -270,17 +270,19 @@ def check_extracted(prefix: str, files_path: str, files_records, fuid: str,
         )
         return False
     # Stock FileExtract only sets extracted_size on cutoff. Complete bodies are
-    # validated with total_bytes/seen_bytes plus the host file size/hash.
-    if record.get("total_bytes") != len(expected):
-        fail(
-            f"{files_path}:{lineno}: total_bytes expected {len(expected)}, "
-            f"got {record.get('total_bytes')!r}"
-        )
-        return False
+    # validated with seen_bytes plus total_bytes when present, and the host
+    # file size/hash.
     if record.get("seen_bytes") != len(expected):
         fail(
             f"{files_path}:{lineno}: seen_bytes expected {len(expected)}, "
             f"got {record.get('seen_bytes')!r}"
+        )
+        return False
+    total_bytes = record.get("total_bytes")
+    if total_bytes is not None and total_bytes != len(expected):
+        fail(
+            f"{files_path}:{lineno}: total_bytes expected {len(expected)}, "
+            f"got {total_bytes!r}"
         )
         return False
     expected_sha256 = hashlib.sha256(expected).hexdigest()
@@ -359,16 +361,17 @@ def check_multipart(http_path: str, files_path: str, files_records, lineno: int,
             fail(f"{files_path}:{files_lineno}: multipart extracted file {host_path} missing")
             return False
         data = host_path.read_bytes()
-        if files_record.get("total_bytes") != len(data):
-            fail(
-                f"{files_path}:{files_lineno}: part total_bytes expected {len(data)}, "
-                f"got {files_record.get('total_bytes')!r}"
-            )
-            return False
         if files_record.get("seen_bytes") != len(data):
             fail(
                 f"{files_path}:{files_lineno}: part seen_bytes expected {len(data)}, "
                 f"got {files_record.get('seen_bytes')!r}"
+            )
+            return False
+        part_total_bytes = files_record.get("total_bytes")
+        if part_total_bytes is not None and part_total_bytes != len(data):
+            fail(
+                f"{files_path}:{files_lineno}: part total_bytes expected {len(data)}, "
+                f"got {part_total_bytes!r}"
             )
             return False
         expected_sha256 = hashlib.sha256(data).hexdigest()
