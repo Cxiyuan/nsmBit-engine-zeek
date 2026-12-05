@@ -64,6 +64,17 @@ const capture_sensitive_http: bool = T &redef;
 # Extract complete HTTP bodies. Keep T for the full-traffic data-source model.
 const extract_http_bodies: bool = T &redef;
 
+# MinIO/S3 object contract for extracted bodies:
+#   s3://<body_store_bucket>/<body_store_prefix><fuid>
+# The uploader sidecar MUST use the same bucket and prefix; body_store_prefix
+# must end with "/". http.log only publishes the path. Objects may appear after
+# the http.log record is written (the sidecar uploads asynchronously), so
+# consumers such as Flink must retry when an object is not yet present.
+# Credentials never live in Zeek config; they are supplied to the uploader via
+# env/Secrets only.
+const body_store_bucket: string = "nsmbit-bodies" &redef;
+const body_store_prefix: string = "bodies/" &redef;
+
 # The data contract is "many logs, one row per protocol detail, joined
 # downstream by uid/flow". Keep connection- and link-layer context in conn.log
 # rather than duplicating it into http.log.
@@ -201,6 +212,13 @@ redef record HTTP::Info += {
     # re-imposed a limit); it is never silent.
     req_body_status:  string &log &optional;
     resp_body_status: string &log &optional;
+    # Object-store path of the extracted body:
+    #   s3://<body_store_bucket>/<body_store_prefix><fuid>
+    # Set only when the entity has a body and a fuid. The uploader sidecar
+    # uploads asynchronously, so the object may not exist yet when http.log is
+    # read; consumers must retry. The path is omitted for no-body entities.
+    req_body_minio_path:  string &log &optional;
+    resp_body_minio_path: string &log &optional;
 };
 
 # Join one more occurrence of a sensitive header onto the value already
@@ -346,7 +364,15 @@ event http_message_done(c: connection, is_orig: bool, stat: http_message_stat) &
         if ( c$http?$orig_fuids && |c$http$orig_fuids| > 0 )
             {
             c$http$req_body_fuid = c$http$orig_fuids[0];
-            c$http$req_body_status = stat$body_length == 0 ? "no_body" : "ref";
+            if ( stat$body_length > 0 )
+                {
+                c$http$req_body_status = "ref";
+                c$http$req_body_minio_path =
+                    fmt("s3://%s/%s%s", body_store_bucket, body_store_prefix,
+                        c$http$orig_fuids[0]);
+                }
+            else
+                c$http$req_body_status = "no_body";
             }
         else
             c$http$req_body_status = stat$body_length == 0 ? "no_body" : "extract_failed";
@@ -357,7 +383,15 @@ event http_message_done(c: connection, is_orig: bool, stat: http_message_stat) &
         if ( c$http?$resp_fuids && |c$http$resp_fuids| > 0 )
             {
             c$http$resp_body_fuid = c$http$resp_fuids[0];
-            c$http$resp_body_status = stat$body_length == 0 ? "no_body" : "ref";
+            if ( stat$body_length > 0 )
+                {
+                c$http$resp_body_status = "ref";
+                c$http$resp_body_minio_path =
+                    fmt("s3://%s/%s%s", body_store_bucket, body_store_prefix,
+                        c$http$resp_fuids[0]);
+                }
+            else
+                c$http$resp_body_status = "no_body";
             }
         else
             c$http$resp_body_status = stat$body_length == 0 ? "no_body" : "extract_failed";
