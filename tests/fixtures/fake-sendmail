@@ -1,0 +1,3 @@
+#!/bin/sh
+# CI-only fake sendmail: capture the email body as a marker file.
+cat > /email-out/email-marker
