@@ -219,17 +219,162 @@ redef record HTTP::Info += {
     # read; consumers must retry. The path is omitted for no-body entities.
     req_body_minio_path:  string &log &optional;
     resp_body_minio_path: string &log &optional;
-    # Full top-level request/response header lines, each terminated by CRLF,
-    # in wire order (original_name, falling back to name). Values are parsed,
-    # not byte-exact wire: header names may be upper-case and folded lines are
-    # unfolded. The terminating blank line is NOT included; a consumer
-    # reconstructs a message as start line + req_headers/resp_headers + CRLF +
-    # body. These blocks include raw Cookie/Set-Cookie/Authorization values
-    # (user-approved) and make http.log noticeably larger. header_order remains
-    # the compact name-only view.
-    req_headers:  string &log &optional;
-    resp_headers: string &log &optional;
+
+    # Standard/common top-level request headers. Names are direction-prefixed
+    # so request and response headers that share a name (Cache-Control,
+    # Connection, Content-Length, Transfer-Encoding) do not collide. Missing
+    # headers leave the field unset; repeated occurrences are joined with ", ".
+    # Nested multipart part headers are excluded (top-level only).
+    req_accept:                       string &log &optional;
+    req_accept_charset:               string &log &optional;
+    req_accept_encoding:              string &log &optional;
+    req_accept_language:              string &log &optional;
+    req_access_control_request_headers: string &log &optional;
+    req_access_control_request_method:  string &log &optional;
+    req_cache_control:                string &log &optional;
+    req_connection:                   string &log &optional;
+    req_content_length:               string &log &optional;
+    req_dnt:                          string &log &optional;
+    req_expect:                       string &log &optional;
+    req_forwarded:                    string &log &optional;
+    req_if_match:                     string &log &optional;
+    req_if_modified_since:            string &log &optional;
+    req_if_none_match:                string &log &optional;
+    req_if_range:                     string &log &optional;
+    req_if_unmodified_since:          string &log &optional;
+    req_max_forwards:                 string &log &optional;
+    req_pragma:                       string &log &optional;
+    req_proxy_authorization:          string &log &optional;
+    req_range:                        string &log &optional;
+    req_te:                           string &log &optional;
+    req_trailer:                      string &log &optional;
+    req_transfer_encoding:            string &log &optional;
+    req_upgrade_insecure_requests:    string &log &optional;
+    req_x_forwarded_host:             string &log &optional;
+    req_x_forwarded_port:             string &log &optional;
+    req_x_forwarded_proto:            string &log &optional;
+    req_x_requested_with:             string &log &optional;
+    req_sec_fetch_dest:               string &log &optional;
+    req_sec_fetch_mode:               string &log &optional;
+    req_sec_fetch_site:               string &log &optional;
+    req_sec_fetch_user:               string &log &optional;
+    req_sec_ch_ua:                    string &log &optional;
+    req_sec_ch_ua_mobile:             string &log &optional;
+    req_sec_ch_ua_platform:           string &log &optional;
+    req_sec_websocket_key:            string &log &optional;
+    req_sec_websocket_version:        string &log &optional;
+    req_sec_websocket_protocol:       string &log &optional;
+    req_sec_websocket_extensions:     string &log &optional;
+
+    # Standard/common top-level response headers. Same naming/join/optionality
+    # rules as the request side.
+    resp_accept_ranges:                   string &log &optional;
+    resp_access_control_allow_credentials: string &log &optional;
+    resp_access_control_allow_headers:     string &log &optional;
+    resp_access_control_allow_methods:     string &log &optional;
+    resp_access_control_allow_origin:      string &log &optional;
+    resp_access_control_expose_headers:    string &log &optional;
+    resp_access_control_max_age:           string &log &optional;
+    resp_age:                             string &log &optional;
+    resp_alt_svc:                         string &log &optional;
+    resp_cache_control:                   string &log &optional;
+    resp_connection:                      string &log &optional;
+    resp_content_length:                  string &log &optional;
+    resp_content_range:                   string &log &optional;
+    resp_content_security_policy:         string &log &optional;
+    resp_date:                            string &log &optional;
+    resp_etag:                            string &log &optional;
+    resp_expires:                         string &log &optional;
+    resp_last_modified:                   string &log &optional;
+    resp_link:                            string &log &optional;
+    resp_location:                        string &log &optional;
+    resp_permissions_policy:              string &log &optional;
+    resp_proxy_authenticate:              string &log &optional;
+    resp_referrer_policy:                 string &log &optional;
+    resp_retry_after:                     string &log &optional;
+    resp_server:                          string &log &optional;
+    resp_strict_transport_security:       string &log &optional;
+    resp_transfer_encoding:               string &log &optional;
+    resp_vary:                            string &log &optional;
+    resp_www_authenticate:                string &log &optional;
+    resp_x_aspnet_version:                string &log &optional;
+    resp_x_content_type_options:          string &log &optional;
+    resp_x_frame_options:                 string &log &optional;
+    resp_x_generator:                     string &log &optional;
+    resp_x_powered_by:                    string &log &optional;
+    resp_x_xss_protection:                string &log &optional;
+    resp_sec_websocket_accept:            string &log &optional;
+
+    # Unknown/unlisted top-level headers. Zeek 9.0.1 cannot log table values,
+    # so these are logged as a vector of "Original-Name: value" entries
+    # (split at the first ": "). The key keeps the original case (falling back
+    # to the upper-case name); repeated same-name values are merged into one
+    # entry with ", ". The vector is unset when no unknown header was seen.
+    req_extra_headers:  vector of string &log &optional;
+    resp_extra_headers: vector of string &log &optional;
 };
+
+# Names (upper case) that must not be copied into the extra-header maps. This
+# covers every dedicated field plus the headers already captured by stock Zeek
+# or Phase 1/2 (which are not duplicated as dedicated fields).
+global handled_headers: set[string] = set(
+    # stock HTTP::Info fields
+    "HOST", "USER-AGENT", "REFERER", "ORIGIN",
+    # existing Phase 1/2 dedicated fields
+    "CONTENT-TYPE", "CONTENT-ENCODING", "COOKIE", "SET-COOKIE", "AUTHORIZATION",
+    "VIA", "FORWARDED", "X-FORWARDED-FOR", "X-REAL-IP", "TRUE-CLIENT-IP",
+    "UPGRADE",
+    # request dedicated fields
+    "ACCEPT", "ACCEPT-CHARSET", "ACCEPT-ENCODING", "ACCEPT-LANGUAGE",
+    "ACCESS-CONTROL-REQUEST-HEADERS", "ACCESS-CONTROL-REQUEST-METHOD",
+    "CACHE-CONTROL", "CONNECTION", "CONTENT-LENGTH", "DNT", "EXPECT",
+    "IF-MATCH", "IF-MODIFIED-SINCE", "IF-NONE-MATCH", "IF-RANGE",
+    "IF-UNMODIFIED-SINCE", "MAX-FORWARDS", "PRAGMA", "PROXY-AUTHORIZATION",
+    "RANGE", "TE", "TRAILER", "TRANSFER-ENCODING",
+    "UPGRADE-INSECURE-REQUESTS", "X-FORWARDED-HOST", "X-FORWARDED-PORT",
+    "X-FORWARDED-PROTO", "X-REQUESTED-WITH", "SEC-FETCH-DEST",
+    "SEC-FETCH-MODE", "SEC-FETCH-SITE", "SEC-FETCH-USER", "SEC-CH-UA",
+    "SEC-CH-UA-MOBILE", "SEC-CH-UA-PLATFORM", "SEC-WEBSOCKET-KEY",
+    "SEC-WEBSOCKET-VERSION", "SEC-WEBSOCKET-PROTOCOL",
+    "SEC-WEBSOCKET-EXTENSIONS",
+    # response dedicated fields
+    "ACCEPT-RANGES", "ACCESS-CONTROL-ALLOW-CREDENTIALS",
+    "ACCESS-CONTROL-ALLOW-HEADERS", "ACCESS-CONTROL-ALLOW-METHODS",
+    "ACCESS-CONTROL-ALLOW-ORIGIN", "ACCESS-CONTROL-EXPOSE-HEADERS",
+    "ACCESS-CONTROL-MAX-AGE", "AGE", "ALT-SVC", "CONTENT-RANGE",
+    "CONTENT-SECURITY-POLICY", "DATE", "ETAG", "EXPIRES", "LAST-MODIFIED",
+    "LINK", "LOCATION", "PERMISSIONS-POLICY", "PROXY-AUTHENTICATE",
+    "REFERRER-POLICY", "RETRY-AFTER", "SERVER", "STRICT-TRANSPORT-SECURITY",
+    "VARY", "WWW-AUTHENTICATE", "X-ASPNET-VERSION",
+    "X-CONTENT-TYPE-OPTIONS", "X-FRAME-OPTIONS", "X-GENERATOR",
+    "X-POWERED-BY", "X-XSS-PROTECTION", "SEC-WEBSOCKET-ACCEPT"
+    );
+
+# Join one more occurrence of a header value with ", ".
+function append_header_value(has_existing: bool, existing: string,
+                             value: string): string
+    {
+    return has_existing ? fmt("%s, %s", existing, value) : value;
+    }
+
+# Add an unknown header to the loggable extra-header vector, merging repeated
+# same-name entries with ", ". Entries are "Original-Name: value"; the prefix
+# check includes the ": " separator so one name cannot match a longer name.
+function add_extra_header(extra: vector of string, header_name: string,
+                          value: string): bool
+    {
+    local prefix = fmt("%s: ", header_name);
+    for ( i in extra )
+        {
+        if ( strstr(extra[i], prefix) == 1 )
+            {
+            extra[i] = fmt("%s, %s", extra[i], value);
+            return T;
+            }
+        }
+    extra += fmt("%s: %s", header_name, value);
+    return T;
+    }
 
 # Join one more occurrence of a sensitive header onto the value already
 # captured, separated by "\n", and truncate the result at limit bytes.
@@ -253,156 +398,439 @@ event http_request(c: connection, method: string, original_URI: string,
     c$http$raw_http_version = version;
     }
 
-event http_header(c: connection, is_orig: bool, name: string, value: string) &priority=0
+event http_header(c: connection, is_orig: bool, original_name: string, name: string,
+                  value: string) &priority=0
     {
     if ( ! c?$http )
         return;
 
-    # Zeek's HTTP analyzer normalizes header names to upper case.
-    if ( ! is_orig )
-        {
-        # Response direction: Set-Cookie is captured only when raw sensitive
-        # capture is enabled. Response Content-Type is always captured.
-        if ( capture_sensitive_http && name == "SET-COOKIE" )
-            c$http$set_cookie = join_sensitive_header(
-                c$http?$set_cookie, c$http?$set_cookie ? c$http$set_cookie : "",
-                value, max_sensitive_header_bytes);
-
-        # Response Content-Encoding is metadata for interpreting the extracted
-        # body, so it is always captured (not gated by the sensitive switch).
-        if ( name == "CONTENT-ENCODING" )
-            {
-            if ( c$http?$resp_content_encoding )
-                c$http$resp_content_encoding = fmt("%s, %s", c$http$resp_content_encoding, value);
-            else
-                c$http$resp_content_encoding = value;
-            }
-
-        if ( name != "CONTENT-TYPE" )
-            return;
-
-        if ( c$http?$resp_content_type )
-            c$http$resp_content_type = fmt("%s, %s", c$http$resp_content_type, value);
-        else
-            c$http$resp_content_type = value;
-        return;
-        }
-
-    if ( capture_sensitive_http && name == "COOKIE" )
-        {
-        c$http$cookie = join_sensitive_header(
-            c$http?$cookie, c$http?$cookie ? c$http$cookie : "",
-            value, max_sensitive_header_bytes);
-        }
-    else if ( capture_sensitive_http && name == "AUTHORIZATION" )
-        {
-        c$http$authorization = join_sensitive_header(
-            c$http?$authorization, c$http?$authorization ? c$http$authorization : "",
-            value, max_sensitive_header_bytes);
-        }
-    else if ( name == "X-FORWARDED-FOR" )
-        {
-        if ( c$http?$xff )
-            c$http$xff = fmt("%s, %s", c$http$xff, value);
-        else
-            c$http$xff = value;
-        }
-    else if ( name == "X-REAL-IP" || name == "TRUE-CLIENT-IP" )
-        {
-        if ( c$http?$x_real_ip )
-            c$http$x_real_ip = fmt("%s, %s", c$http$x_real_ip, value);
-        else
-            c$http$x_real_ip = value;
-        }
-    else if ( name == "VIA" )
-        {
-        if ( c$http?$via )
-            c$http$via = fmt("%s; %s", c$http$via, value);
-        else
-            c$http$via = value;
-        }
-    else if ( name == "FORWARDED" )
-        {
-        local forwarded_value = fmt("Forwarded: %s", value);
-        if ( c$http?$via )
-            c$http$via = fmt("%s; %s", c$http$via, forwarded_value);
-        else
-            c$http$via = forwarded_value;
-        }
-    else if ( name == "CONTENT-TYPE" )
-        {
-        if ( c$http?$orig_content_type )
-            c$http$orig_content_type = fmt("%s, %s", c$http$orig_content_type, value);
-        else
-            c$http$orig_content_type = value;
-        }
-    else if ( name == "CONTENT-ENCODING" )
-        {
-        if ( c$http?$req_content_encoding )
-            c$http$req_content_encoding = fmt("%s, %s", c$http$req_content_encoding, value);
-        else
-            c$http$req_content_encoding = value;
-        }
-    else if ( name == "UPGRADE" )
-        {
-        if ( c$http?$upgrade )
-            c$http$upgrade = fmt("%s, %s", c$http$upgrade, value);
-        else
-            c$http$upgrade = value;
-        }
-
-    # Preserve request-header order for downstream heuristics. Cap the vector
-    # at 64 entries so a malicious request cannot grow the log without bound.
-    if ( ! c$http?$header_order )
-        c$http$header_order = vector();
-    if ( |c$http$header_order| < 64 )
-        c$http$header_order += name;
-    }
-
-# Serialize the complete top-level header block. http_all_headers is also
-# raised for headers of nested body entities (multipart parts), so only the
-# message-level entity is accepted: http_begin_entity runs when the top-level
-# message is constructed (depth 1), while nested entities are at depth >= 2.
-# A second guard on the field being unset keeps the first set per direction.
-event http_all_headers(c: connection, is_orig: bool, hlist: mime_header_list) &priority=0
-    {
-    if ( ! c?$http )
-        return;
-
+    # Only the top-level message headers. http_header is also raised for
+    # nested body entity (multipart part) headers; http_begin_entity has
+    # already run for the top-level entity (depth 1), while nested entities
+    # are at depth >= 2. Nested part headers must not pollute the dedicated
+    # fields, extras, or header_order.
     if ( is_orig )
         {
-        if ( c$http$orig_mime_depth != 1 || c$http?$req_headers )
+        if ( c$http$orig_mime_depth != 1 )
             return;
         }
     else
         {
-        if ( c$http$resp_mime_depth != 1 || c$http?$resp_headers )
+        if ( c$http$resp_mime_depth != 1 )
             return;
         }
 
-    local lines: vector of string = vector();
-    local i: count = 1;
-    local n: count = |hlist|;
-    # ToHeaderTable() assigns contiguous keys 1..n, so this preserves the
-    # original header order even though mime_header_list is a table.
-    while ( i <= n )
-        {
-        if ( i in hlist )
-            {
-            local h = hlist[i];
-            local header_name = |h$original_name| > 0 ? h$original_name : h$name;
-            lines += fmt("%s: %s\r\n", header_name, h$value);
-            }
-        ++i;
-        }
-
-    local block = join_string_vec(lines, "");
     if ( is_orig )
-        c$http$req_headers = block;
-    else
-        c$http$resp_headers = block;
-    }
+        {
+        switch ( name )
+            {
+            case "COOKIE":
+                if ( capture_sensitive_http )
+                    c$http$cookie = join_sensitive_header(
+                        c$http?$cookie, c$http?$cookie ? c$http$cookie : "",
+                        value, max_sensitive_header_bytes);
+                break;
+            case "AUTHORIZATION":
+                if ( capture_sensitive_http )
+                    c$http$authorization = join_sensitive_header(
+                        c$http?$authorization, c$http?$authorization ? c$http$authorization : "",
+                        value, max_sensitive_header_bytes);
+                break;
+            case "X-FORWARDED-FOR":
+                c$http$xff = append_header_value(c$http?$xff,
+                    c$http?$xff ? c$http$xff : "", value);
+                break;
+            case "X-REAL-IP":
+                c$http$x_real_ip = append_header_value(c$http?$x_real_ip,
+                    c$http?$x_real_ip ? c$http$x_real_ip : "", value);
+                break;
+            case "TRUE-CLIENT-IP":
+                c$http$x_real_ip = append_header_value(c$http?$x_real_ip,
+                    c$http?$x_real_ip ? c$http$x_real_ip : "", value);
+                break;
+            case "VIA":
+                if ( c$http?$via )
+                    c$http$via = fmt("%s; %s", c$http$via, value);
+                else
+                    c$http$via = value;
+                break;
+            case "FORWARDED":
+                local forwarded_value = fmt("Forwarded: %s", value);
+                if ( c$http?$via )
+                    c$http$via = fmt("%s; %s", c$http$via, forwarded_value);
+                else
+                    c$http$via = forwarded_value;
+                c$http$req_forwarded = append_header_value(c$http?$req_forwarded,
+                    c$http?$req_forwarded ? c$http$req_forwarded : "", value);
+                break;
+            case "CONTENT-TYPE":
+                c$http$orig_content_type = append_header_value(c$http?$orig_content_type,
+                    c$http?$orig_content_type ? c$http$orig_content_type : "", value);
+                break;
+            case "CONTENT-ENCODING":
+                c$http$req_content_encoding = append_header_value(c$http?$req_content_encoding,
+                    c$http?$req_content_encoding ? c$http$req_content_encoding : "", value);
+                break;
+            case "UPGRADE":
+                c$http$upgrade = append_header_value(c$http?$upgrade,
+                    c$http?$upgrade ? c$http$upgrade : "", value);
+                break;
+            case "ACCEPT":
+                c$http$req_accept = append_header_value(c$http?$req_accept,
+                    c$http?$req_accept ? c$http$req_accept : "", value);
+                break;
+            case "ACCEPT-CHARSET":
+                c$http$req_accept_charset = append_header_value(c$http?$req_accept_charset,
+                    c$http?$req_accept_charset ? c$http$req_accept_charset : "", value);
+                break;
+            case "ACCEPT-ENCODING":
+                c$http$req_accept_encoding = append_header_value(c$http?$req_accept_encoding,
+                    c$http?$req_accept_encoding ? c$http$req_accept_encoding : "", value);
+                break;
+            case "ACCEPT-LANGUAGE":
+                c$http$req_accept_language = append_header_value(c$http?$req_accept_language,
+                    c$http?$req_accept_language ? c$http$req_accept_language : "", value);
+                break;
+            case "ACCESS-CONTROL-REQUEST-HEADERS":
+                c$http$req_access_control_request_headers = append_header_value(
+                    c$http?$req_access_control_request_headers,
+                    c$http?$req_access_control_request_headers ? c$http$req_access_control_request_headers : "", value);
+                break;
+            case "ACCESS-CONTROL-REQUEST-METHOD":
+                c$http$req_access_control_request_method = append_header_value(
+                    c$http?$req_access_control_request_method,
+                    c$http?$req_access_control_request_method ? c$http$req_access_control_request_method : "", value);
+                break;
+            case "CACHE-CONTROL":
+                c$http$req_cache_control = append_header_value(c$http?$req_cache_control,
+                    c$http?$req_cache_control ? c$http$req_cache_control : "", value);
+                break;
+            case "CONNECTION":
+                c$http$req_connection = append_header_value(c$http?$req_connection,
+                    c$http?$req_connection ? c$http$req_connection : "", value);
+                break;
+            case "CONTENT-LENGTH":
+                c$http$req_content_length = append_header_value(c$http?$req_content_length,
+                    c$http?$req_content_length ? c$http$req_content_length : "", value);
+                break;
+            case "DNT":
+                c$http$req_dnt = append_header_value(c$http?$req_dnt,
+                    c$http?$req_dnt ? c$http$req_dnt : "", value);
+                break;
+            case "EXPECT":
+                c$http$req_expect = append_header_value(c$http?$req_expect,
+                    c$http?$req_expect ? c$http$req_expect : "", value);
+                break;
+            case "IF-MATCH":
+                c$http$req_if_match = append_header_value(c$http?$req_if_match,
+                    c$http?$req_if_match ? c$http$req_if_match : "", value);
+                break;
+            case "IF-MODIFIED-SINCE":
+                c$http$req_if_modified_since = append_header_value(c$http?$req_if_modified_since,
+                    c$http?$req_if_modified_since ? c$http$req_if_modified_since : "", value);
+                break;
+            case "IF-NONE-MATCH":
+                c$http$req_if_none_match = append_header_value(c$http?$req_if_none_match,
+                    c$http?$req_if_none_match ? c$http$req_if_none_match : "", value);
+                break;
+            case "IF-RANGE":
+                c$http$req_if_range = append_header_value(c$http?$req_if_range,
+                    c$http?$req_if_range ? c$http$req_if_range : "", value);
+                break;
+            case "IF-UNMODIFIED-SINCE":
+                c$http$req_if_unmodified_since = append_header_value(c$http?$req_if_unmodified_since,
+                    c$http?$req_if_unmodified_since ? c$http$req_if_unmodified_since : "", value);
+                break;
+            case "MAX-FORWARDS":
+                c$http$req_max_forwards = append_header_value(c$http?$req_max_forwards,
+                    c$http?$req_max_forwards ? c$http$req_max_forwards : "", value);
+                break;
+            case "PRAGMA":
+                c$http$req_pragma = append_header_value(c$http?$req_pragma,
+                    c$http?$req_pragma ? c$http$req_pragma : "", value);
+                break;
+            case "PROXY-AUTHORIZATION":
+                c$http$req_proxy_authorization = append_header_value(c$http?$req_proxy_authorization,
+                    c$http?$req_proxy_authorization ? c$http$req_proxy_authorization : "", value);
+                break;
+            case "RANGE":
+                c$http$req_range = append_header_value(c$http?$req_range,
+                    c$http?$req_range ? c$http$req_range : "", value);
+                break;
+            case "TE":
+                c$http$req_te = append_header_value(c$http?$req_te,
+                    c$http?$req_te ? c$http$req_te : "", value);
+                break;
+            case "TRAILER":
+                c$http$req_trailer = append_header_value(c$http?$req_trailer,
+                    c$http?$req_trailer ? c$http$req_trailer : "", value);
+                break;
+            case "TRANSFER-ENCODING":
+                c$http$req_transfer_encoding = append_header_value(c$http?$req_transfer_encoding,
+                    c$http?$req_transfer_encoding ? c$http$req_transfer_encoding : "", value);
+                break;
+            case "UPGRADE-INSECURE-REQUESTS":
+                c$http$req_upgrade_insecure_requests = append_header_value(
+                    c$http?$req_upgrade_insecure_requests,
+                    c$http?$req_upgrade_insecure_requests ? c$http$req_upgrade_insecure_requests : "", value);
+                break;
+            case "X-FORWARDED-HOST":
+                c$http$req_x_forwarded_host = append_header_value(c$http?$req_x_forwarded_host,
+                    c$http?$req_x_forwarded_host ? c$http$req_x_forwarded_host : "", value);
+                break;
+            case "X-FORWARDED-PORT":
+                c$http$req_x_forwarded_port = append_header_value(c$http?$req_x_forwarded_port,
+                    c$http?$req_x_forwarded_port ? c$http$req_x_forwarded_port : "", value);
+                break;
+            case "X-FORWARDED-PROTO":
+                c$http$req_x_forwarded_proto = append_header_value(c$http?$req_x_forwarded_proto,
+                    c$http?$req_x_forwarded_proto ? c$http$req_x_forwarded_proto : "", value);
+                break;
+            case "X-REQUESTED-WITH":
+                c$http$req_x_requested_with = append_header_value(c$http?$req_x_requested_with,
+                    c$http?$req_x_requested_with ? c$http$req_x_requested_with : "", value);
+                break;
+            case "SEC-FETCH-DEST":
+                c$http$req_sec_fetch_dest = append_header_value(c$http?$req_sec_fetch_dest,
+                    c$http?$req_sec_fetch_dest ? c$http$req_sec_fetch_dest : "", value);
+                break;
+            case "SEC-FETCH-MODE":
+                c$http$req_sec_fetch_mode = append_header_value(c$http?$req_sec_fetch_mode,
+                    c$http?$req_sec_fetch_mode ? c$http$req_sec_fetch_mode : "", value);
+                break;
+            case "SEC-FETCH-SITE":
+                c$http$req_sec_fetch_site = append_header_value(c$http?$req_sec_fetch_site,
+                    c$http?$req_sec_fetch_site ? c$http$req_sec_fetch_site : "", value);
+                break;
+            case "SEC-FETCH-USER":
+                c$http$req_sec_fetch_user = append_header_value(c$http?$req_sec_fetch_user,
+                    c$http?$req_sec_fetch_user ? c$http$req_sec_fetch_user : "", value);
+                break;
+            case "SEC-CH-UA":
+                c$http$req_sec_ch_ua = append_header_value(c$http?$req_sec_ch_ua,
+                    c$http?$req_sec_ch_ua ? c$http$req_sec_ch_ua : "", value);
+                break;
+            case "SEC-CH-UA-MOBILE":
+                c$http$req_sec_ch_ua_mobile = append_header_value(c$http?$req_sec_ch_ua_mobile,
+                    c$http?$req_sec_ch_ua_mobile ? c$http$req_sec_ch_ua_mobile : "", value);
+                break;
+            case "SEC-CH-UA-PLATFORM":
+                c$http$req_sec_ch_ua_platform = append_header_value(c$http?$req_sec_ch_ua_platform,
+                    c$http?$req_sec_ch_ua_platform ? c$http$req_sec_ch_ua_platform : "", value);
+                break;
+            case "SEC-WEBSOCKET-KEY":
+                c$http$req_sec_websocket_key = append_header_value(c$http?$req_sec_websocket_key,
+                    c$http?$req_sec_websocket_key ? c$http$req_sec_websocket_key : "", value);
+                break;
+            case "SEC-WEBSOCKET-VERSION":
+                c$http$req_sec_websocket_version = append_header_value(c$http?$req_sec_websocket_version,
+                    c$http?$req_sec_websocket_version ? c$http$req_sec_websocket_version : "", value);
+                break;
+            case "SEC-WEBSOCKET-PROTOCOL":
+                c$http$req_sec_websocket_protocol = append_header_value(c$http?$req_sec_websocket_protocol,
+                    c$http?$req_sec_websocket_protocol ? c$http$req_sec_websocket_protocol : "", value);
+                break;
+            case "SEC-WEBSOCKET-EXTENSIONS":
+                c$http$req_sec_websocket_extensions = append_header_value(c$http?$req_sec_websocket_extensions,
+                    c$http?$req_sec_websocket_extensions ? c$http$req_sec_websocket_extensions : "", value);
+                break;
+            default:
+                if ( name !in handled_headers )
+                    {
+                    local req_extra_key = |original_name| > 0 ? original_name : name;
+                    if ( ! c$http?$req_extra_headers )
+                        c$http$req_extra_headers = vector();
+                    add_extra_header(c$http$req_extra_headers, req_extra_key, value);
+                    }
+                break;
+            }
 
+        # Preserve request-header order (top-level only), capped at 64 names.
+        if ( ! c$http?$header_order )
+            c$http$header_order = vector();
+        if ( |c$http$header_order| < 64 )
+            c$http$header_order += name;
+        }
+    else
+        {
+        switch ( name )
+            {
+            case "SET-COOKIE":
+                if ( capture_sensitive_http )
+                    c$http$set_cookie = join_sensitive_header(
+                        c$http?$set_cookie, c$http?$set_cookie ? c$http$set_cookie : "",
+                        value, max_sensitive_header_bytes);
+                break;
+            case "CONTENT-TYPE":
+                c$http$resp_content_type = append_header_value(c$http?$resp_content_type,
+                    c$http?$resp_content_type ? c$http$resp_content_type : "", value);
+                break;
+            case "CONTENT-ENCODING":
+                c$http$resp_content_encoding = append_header_value(c$http?$resp_content_encoding,
+                    c$http?$resp_content_encoding ? c$http$resp_content_encoding : "", value);
+                break;
+            case "ACCEPT-RANGES":
+                c$http$resp_accept_ranges = append_header_value(c$http?$resp_accept_ranges,
+                    c$http?$resp_accept_ranges ? c$http$resp_accept_ranges : "", value);
+                break;
+            case "ACCESS-CONTROL-ALLOW-CREDENTIALS":
+                c$http$resp_access_control_allow_credentials = append_header_value(
+                    c$http?$resp_access_control_allow_credentials,
+                    c$http?$resp_access_control_allow_credentials ? c$http$resp_access_control_allow_credentials : "", value);
+                break;
+            case "ACCESS-CONTROL-ALLOW-HEADERS":
+                c$http$resp_access_control_allow_headers = append_header_value(
+                    c$http?$resp_access_control_allow_headers,
+                    c$http?$resp_access_control_allow_headers ? c$http$resp_access_control_allow_headers : "", value);
+                break;
+            case "ACCESS-CONTROL-ALLOW-METHODS":
+                c$http$resp_access_control_allow_methods = append_header_value(
+                    c$http?$resp_access_control_allow_methods,
+                    c$http?$resp_access_control_allow_methods ? c$http$resp_access_control_allow_methods : "", value);
+                break;
+            case "ACCESS-CONTROL-ALLOW-ORIGIN":
+                c$http$resp_access_control_allow_origin = append_header_value(
+                    c$http?$resp_access_control_allow_origin,
+                    c$http?$resp_access_control_allow_origin ? c$http$resp_access_control_allow_origin : "", value);
+                break;
+            case "ACCESS-CONTROL-EXPOSE-HEADERS":
+                c$http$resp_access_control_expose_headers = append_header_value(
+                    c$http?$resp_access_control_expose_headers,
+                    c$http?$resp_access_control_expose_headers ? c$http$resp_access_control_expose_headers : "", value);
+                break;
+            case "ACCESS-CONTROL-MAX-AGE":
+                c$http$resp_access_control_max_age = append_header_value(
+                    c$http?$resp_access_control_max_age,
+                    c$http?$resp_access_control_max_age ? c$http$resp_access_control_max_age : "", value);
+                break;
+            case "AGE":
+                c$http$resp_age = append_header_value(c$http?$resp_age,
+                    c$http?$resp_age ? c$http$resp_age : "", value);
+                break;
+            case "ALT-SVC":
+                c$http$resp_alt_svc = append_header_value(c$http?$resp_alt_svc,
+                    c$http?$resp_alt_svc ? c$http$resp_alt_svc : "", value);
+                break;
+            case "CACHE-CONTROL":
+                c$http$resp_cache_control = append_header_value(c$http?$resp_cache_control,
+                    c$http?$resp_cache_control ? c$http$resp_cache_control : "", value);
+                break;
+            case "CONNECTION":
+                c$http$resp_connection = append_header_value(c$http?$resp_connection,
+                    c$http?$resp_connection ? c$http$resp_connection : "", value);
+                break;
+            case "CONTENT-LENGTH":
+                c$http$resp_content_length = append_header_value(c$http?$resp_content_length,
+                    c$http?$resp_content_length ? c$http$resp_content_length : "", value);
+                break;
+            case "CONTENT-RANGE":
+                c$http$resp_content_range = append_header_value(c$http?$resp_content_range,
+                    c$http?$resp_content_range ? c$http$resp_content_range : "", value);
+                break;
+            case "CONTENT-SECURITY-POLICY":
+                c$http$resp_content_security_policy = append_header_value(c$http?$resp_content_security_policy,
+                    c$http?$resp_content_security_policy ? c$http$resp_content_security_policy : "", value);
+                break;
+            case "DATE":
+                c$http$resp_date = append_header_value(c$http?$resp_date,
+                    c$http?$resp_date ? c$http$resp_date : "", value);
+                break;
+            case "ETAG":
+                c$http$resp_etag = append_header_value(c$http?$resp_etag,
+                    c$http?$resp_etag ? c$http$resp_etag : "", value);
+                break;
+            case "EXPIRES":
+                c$http$resp_expires = append_header_value(c$http?$resp_expires,
+                    c$http?$resp_expires ? c$http$resp_expires : "", value);
+                break;
+            case "LAST-MODIFIED":
+                c$http$resp_last_modified = append_header_value(c$http?$resp_last_modified,
+                    c$http?$resp_last_modified ? c$http$resp_last_modified : "", value);
+                break;
+            case "LINK":
+                c$http$resp_link = append_header_value(c$http?$resp_link,
+                    c$http?$resp_link ? c$http$resp_link : "", value);
+                break;
+            case "LOCATION":
+                c$http$resp_location = append_header_value(c$http?$resp_location,
+                    c$http?$resp_location ? c$http$resp_location : "", value);
+                break;
+            case "PERMISSIONS-POLICY":
+                c$http$resp_permissions_policy = append_header_value(c$http?$resp_permissions_policy,
+                    c$http?$resp_permissions_policy ? c$http$resp_permissions_policy : "", value);
+                break;
+            case "PROXY-AUTHENTICATE":
+                c$http$resp_proxy_authenticate = append_header_value(c$http?$resp_proxy_authenticate,
+                    c$http?$resp_proxy_authenticate ? c$http$resp_proxy_authenticate : "", value);
+                break;
+            case "REFERRER-POLICY":
+                c$http$resp_referrer_policy = append_header_value(c$http?$resp_referrer_policy,
+                    c$http?$resp_referrer_policy ? c$http$resp_referrer_policy : "", value);
+                break;
+            case "RETRY-AFTER":
+                c$http$resp_retry_after = append_header_value(c$http?$resp_retry_after,
+                    c$http?$resp_retry_after ? c$http$resp_retry_after : "", value);
+                break;
+            case "SERVER":
+                c$http$resp_server = append_header_value(c$http?$resp_server,
+                    c$http?$resp_server ? c$http$resp_server : "", value);
+                break;
+            case "STRICT-TRANSPORT-SECURITY":
+                c$http$resp_strict_transport_security = append_header_value(c$http?$resp_strict_transport_security,
+                    c$http?$resp_strict_transport_security ? c$http$resp_strict_transport_security : "", value);
+                break;
+            case "TRANSFER-ENCODING":
+                c$http$resp_transfer_encoding = append_header_value(c$http?$resp_transfer_encoding,
+                    c$http?$resp_transfer_encoding ? c$http$resp_transfer_encoding : "", value);
+                break;
+            case "VARY":
+                c$http$resp_vary = append_header_value(c$http?$resp_vary,
+                    c$http?$resp_vary ? c$http$resp_vary : "", value);
+                break;
+            case "WWW-AUTHENTICATE":
+                c$http$resp_www_authenticate = append_header_value(c$http?$resp_www_authenticate,
+                    c$http?$resp_www_authenticate ? c$http$resp_www_authenticate : "", value);
+                break;
+            case "X-ASPNET-VERSION":
+                c$http$resp_x_aspnet_version = append_header_value(c$http?$resp_x_aspnet_version,
+                    c$http?$resp_x_aspnet_version ? c$http$resp_x_aspnet_version : "", value);
+                break;
+            case "X-CONTENT-TYPE-OPTIONS":
+                c$http$resp_x_content_type_options = append_header_value(c$http?$resp_x_content_type_options,
+                    c$http?$resp_x_content_type_options ? c$http$resp_x_content_type_options : "", value);
+                break;
+            case "X-FRAME-OPTIONS":
+                c$http$resp_x_frame_options = append_header_value(c$http?$resp_x_frame_options,
+                    c$http?$resp_x_frame_options ? c$http$resp_x_frame_options : "", value);
+                break;
+            case "X-GENERATOR":
+                c$http$resp_x_generator = append_header_value(c$http?$resp_x_generator,
+                    c$http?$resp_x_generator ? c$http$resp_x_generator : "", value);
+                break;
+            case "X-POWERED-BY":
+                c$http$resp_x_powered_by = append_header_value(c$http?$resp_x_powered_by,
+                    c$http?$resp_x_powered_by ? c$http$resp_x_powered_by : "", value);
+                break;
+            case "X-XSS-PROTECTION":
+                c$http$resp_x_xss_protection = append_header_value(c$http?$resp_x_xss_protection,
+                    c$http?$resp_x_xss_protection ? c$http$resp_x_xss_protection : "", value);
+                break;
+            case "SEC-WEBSOCKET-ACCEPT":
+                c$http$resp_sec_websocket_accept = append_header_value(c$http?$resp_sec_websocket_accept,
+                    c$http?$resp_sec_websocket_accept ? c$http$resp_sec_websocket_accept : "", value);
+                break;
+            default:
+                if ( name !in handled_headers )
+                    {
+                    local resp_extra_key = |original_name| > 0 ? original_name : name;
+                    if ( ! c$http?$resp_extra_headers )
+                        c$http$resp_extra_headers = vector();
+                    add_extra_header(c$http$resp_extra_headers, resp_extra_key, value);
+                    }
+                break;
+            }
+        }
+    }
 # Record body references before base HTTP writes http.log at priority -5.
 # base/protocols/http/main.zeek sets request_body_len/response_body_len at
 # priority 5, and http entity files exist (with fuids) by the time a message
