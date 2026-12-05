@@ -528,6 +528,107 @@ def keepalive_frames(client_port, client_isn, server_isn, request1, response1, r
     )
 
 
+def websocket_frame(opcode: int, payload: bytes, masked: bool) -> bytes:
+    mask_key = b"\x01\x02\x03\x04"
+    header = bytes([0x80 | opcode, (0x80 if masked else 0) | len(payload)])
+    if not masked:
+        return header + payload
+    masked_payload = bytes(payload[i] ^ mask_key[i % 4] for i in range(len(payload)))
+    return header + mask_key + masked_payload
+
+
+WS_REQUEST = (
+    b"GET /ws HTTP/1.1\r\n"
+    b"Host: example.test\r\n"
+    b"Upgrade: websocket\r\n"
+    b"Connection: Upgrade\r\n"
+    b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    b"Sec-WebSocket-Version: 13\r\n"
+    b"\r\n"
+)
+
+WS_RESPONSE = (
+    b"HTTP/1.1 101 Switching Protocols\r\n"
+    b"Upgrade: websocket\r\n"
+    b"Connection: Upgrade\r\n"
+    b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+    b"\r\n"
+)
+
+WS_FRAMES = [
+    (True, websocket_frame(0x1, b"hello", True)),
+    (False, websocket_frame(0x1, b"world", False)),
+    (True, websocket_frame(0x9, b"ping", True)),
+    (False, websocket_frame(0xA, b"ping", False)),
+    (True, websocket_frame(0x8, b"\x03\xe8", True)),
+    (False, websocket_frame(0x8, b"\x03\xe8", False)),
+]
+
+WEIRD_REQUEST = (
+    b"POST /weird HTTP/1.1\r\n"
+    b"Host: example.test\r\n"
+    b"User-Agent: nsmbit-test\r\n"
+    b"Content-Length: not-a-number\r\n"
+    b"Connection: close\r\n"
+    b"\r\n"
+    b"OK"
+)
+
+
+def tls_client_hello(server_name: str | None) -> bytes:
+    extensions = b""
+    if server_name is not None:
+        name = server_name.encode("ascii")
+        entry = b"\x00" + struct.pack("!H", len(name)) + name
+        sni_data = struct.pack("!H", len(entry)) + entry
+        extensions = struct.pack("!HH", 0x0000, len(sni_data)) + sni_data
+    body = b"\x03\x03" + bytes(range(32)) + b"\x00" + b"\x00\x02\x00\x2f" + b"\x01\x00"
+    if extensions:
+        body += struct.pack("!H", len(extensions)) + extensions
+    handshake = b"\x01" + struct.pack("!I", len(body))[1:] + body
+    return b"\x16\x03\x01" + struct.pack("!H", len(handshake)) + handshake
+
+
+def tls_server_hello() -> bytes:
+    body = b"\x03\x03" + bytes(range(32)) + b"\x00" + b"\x00\x2f" + b"\x00"
+    handshake = b"\x02" + struct.pack("!I", len(body))[1:] + body
+    return b"\x16\x03\x03" + struct.pack("!H", len(handshake)) + handshake
+
+
+TLS_SNI_REQUEST = tls_client_hello("example.test")
+TLS_NO_SNI_REQUEST = tls_client_hello(None)
+TLS_RESPONSE = tls_server_hello()
+
+
+def websocket_frames(client_port, client_isn, server_isn):
+    client_next = client_isn + 1
+    server_next = server_isn + 1
+    frames = handshake_frames(client_port, client_isn, server_isn)
+    frames += [
+        client_frame(client_port, client_next, server_next, FLAG_PSH | FLAG_ACK, WS_REQUEST),
+        server_frame(client_port, server_next, client_next + len(WS_REQUEST), FLAG_ACK, b""),
+        server_frame(client_port, server_next, client_next + len(WS_REQUEST),
+                     FLAG_PSH | FLAG_ACK, WS_RESPONSE),
+        client_frame(client_port, client_next + len(WS_REQUEST),
+                     server_next + len(WS_RESPONSE), FLAG_ACK, b""),
+    ]
+    client_seq = client_next + len(WS_REQUEST)
+    server_seq = server_next + len(WS_RESPONSE)
+    for is_orig, frame in WS_FRAMES:
+        if is_orig:
+            frames.append(client_frame(
+                client_port, client_seq, server_seq, FLAG_PSH | FLAG_ACK, frame,
+            ))
+            client_seq += len(frame)
+        else:
+            frames.append(server_frame(
+                client_port, server_seq, client_seq, FLAG_PSH | FLAG_ACK, frame,
+            ))
+            server_seq += len(frame)
+    frames += teardown_frames(client_port, client_seq, server_seq)
+    return frames
+
+
 def build_pcap() -> tuple[bytes, int, int]:
     connections = [
         # (frames, deltas, number of HTTP requests)
@@ -545,6 +646,13 @@ def build_pcap() -> tuple[bytes, int, int]:
             2,
         ),
         (connection_frames(40005, 6000, 15000, VERSION_REQUEST, RESPONSE), NORMAL_DELTAS_US, 1),
+        (websocket_frames(40200, 70000, 80000), [0] + [1000] * 16, 1),
+        (connection_frames(40300, 80000, 90000, TLS_SNI_REQUEST, TLS_RESPONSE),
+         NORMAL_DELTAS_US, 0),
+        (connection_frames(40301, 81000, 91000, TLS_NO_SNI_REQUEST, TLS_RESPONSE),
+         NORMAL_DELTAS_US, 0),
+        (connection_frames(40400, 82000, 92000, WEIRD_REQUEST, RESPONSE),
+         NORMAL_DELTAS_US, 1),
     ]
 
     for case in BODY_CASES:
