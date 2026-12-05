@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Generate a deterministic HTTP pcap that exercises X-Forwarded-For logging.
+"""Generate a deterministic HTTP pcap that exercises X-Forwarded-For and
+Phase 1 HTTP enrichment logging.
 
-Two TCP connections to 192.0.2.20:80 are included:
+Three TCP connections to 192.0.2.20:80 are included:
 
   * 192.0.2.10:40000 requests /xff-test with two X-Forwarded-For headers;
-  * 192.0.2.10:40001 requests /no-xff without any X-Forwarded-For header.
+  * 192.0.2.10:40001 requests /no-xff without any X-Forwarded-For header;
+  * 192.0.2.10:40002 requests /phase1 with the Phase 1 enrichment headers.
 
 Only the Python standard library is used. IPv4/TCP checksums and sequence
 numbers are computed so Zeek accepts the packets without -C.
@@ -59,6 +61,40 @@ RESPONSE = (
     b"\r\n"
     b"OK"
 )
+
+# Header order is asserted exactly by tests/check_http_phase1.py. Do not add
+# Connection here: it would show up in header_order as an extra entry.
+PHASE1_REQUEST = (
+    b"GET /phase1 HTTP/1.1\r\n"
+    b"Host: example.test\r\n"
+    b"User-Agent: nsmbit-test\r\n"
+    b"X-Real-IP: 203.0.113.10\r\n"
+    b"True-Client-IP: 203.0.113.11\r\n"
+    b"Via: 1.1 proxy1\r\n"
+    b"Forwarded: for=192.0.2.50\r\n"
+    b"Content-Type: application/x-www-form-urlencoded\r\n"
+    b"Upgrade: nsmbit-test-proto\r\n"
+    b"\r\n"
+)
+
+PHASE1_RESPONSE = (
+    b"HTTP/1.1 200 OK\r\n"
+    b"Content-Type: text/plain\r\n"
+    b"Content-Length: 2\r\n"
+    b"Connection: close\r\n"
+    b"\r\n"
+    b"OK"
+)
+
+# Per-packet timestamp deltas in microseconds. The Phase 1 response follows
+# its request by 20ms (request at +3ms, server ACK at +4ms, response at +23ms),
+# which is what the resp_latency assertion expects.
+CONNECTION_DELTAS_US = [
+    0, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000,
+]
+PHASE1_DELTAS_US = [
+    0, 1000, 1000, 1000, 1000, 19000, 1000, 1000, 1000, 1000, 1000,
+]
 
 _next_ident = 1
 
@@ -136,16 +172,28 @@ def connection_frames(client_port, client_isn, server_isn, request, response):
 
 
 def build_pcap() -> bytes:
-    frames = connection_frames(40000, 1000, 5000, XFF_REQUEST, RESPONSE)
-    frames += connection_frames(40001, 2000, 7000, PLAIN_REQUEST, RESPONSE)
+    connections = [
+        (connection_frames(40000, 1000, 5000, XFF_REQUEST, RESPONSE), CONNECTION_DELTAS_US),
+        (connection_frames(40001, 2000, 7000, PLAIN_REQUEST, RESPONSE), CONNECTION_DELTAS_US),
+        (connection_frames(40002, 3000, 9000, PHASE1_REQUEST, PHASE1_RESPONSE), PHASE1_DELTAS_US),
+    ]
+
+    packets = []
+    start_us = 0
+    for frames, deltas in connections:
+        current_us = start_us
+        for frame, delta in zip(frames, deltas):
+            current_us += delta
+            packets.append((current_us, frame))
+        start_us = current_us + 10000  # 10ms idle before the next connection
 
     data = bytearray(struct.pack(
         "<IHHIIII", PCAP_MAGIC, PCAP_VERSION_MAJOR, PCAP_VERSION_MINOR,
         0, 0, PCAP_SNAPLEN, LINKTYPE_ETHERNET,
     ))
-    for index, frame in enumerate(frames):
-        ts_sec = BASE_TS_SECONDS + index // 1000
-        ts_usec = (index % 1000) * 1000
+    for offset_us, frame in packets:
+        ts_sec = BASE_TS_SECONDS + offset_us // 1_000_000
+        ts_usec = offset_us % 1_000_000
         data += struct.pack("<IIII", ts_sec, ts_usec, len(frame), len(frame))
         data += frame
     return bytes(data)
@@ -173,7 +221,7 @@ def main(argv: list[str]) -> int:
 
     print(
         f"wrote {output_path}: {len(written)} bytes, magic=0x{magic:08x}, "
-        f"22 packets, 2 HTTP requests"
+        f"33 packets, 3 HTTP requests"
     )
     return 0
 
