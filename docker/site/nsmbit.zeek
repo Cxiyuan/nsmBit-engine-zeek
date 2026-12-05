@@ -6,6 +6,9 @@
 # installed by the base image and must keep receiving upstream updates.
 
 @load local
+# Explicitly load the base HTTP analyzer so HTTP::Info (and the http_header
+# event used below) is defined even if the stock local.zeek policy changes.
+@load base/protocols/http
 @load policy/tuning/json-logs.zeek
 
 # Do not send file hashes to Team Cymru's malware hash registry by default.
@@ -43,4 +46,26 @@ event zeek_init() &priority=-100000
 hook Notice::notice(n: Notice::Info) &priority=-4
     {
     n$email_dest = set();
+    }
+
+# Expose the raw client X-Forwarded-For request header as a dedicated
+# http.log field. The value is attacker-controllable and must be treated as
+# untrusted; multiple XFF headers are joined with ", " in arrival order.
+redef record HTTP::Info += {
+    xff: string &log &optional;
+};
+
+event http_header(c: connection, is_orig: bool, name: string, value: string) &priority=0
+    {
+    if ( ! is_orig || ! c?$http )
+        return;
+
+    # Zeek's HTTP analyzer normalizes header names to upper case.
+    if ( name != "X-FORWARDED-FOR" )
+        return;
+
+    if ( c$http?$xff )
+        c$http$xff = fmt("%s, %s", c$http$xff, value);
+    else
+        c$http$xff = value;
     }

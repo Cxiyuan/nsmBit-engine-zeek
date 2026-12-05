@@ -357,7 +357,47 @@ if ! python3 tests/check_conn_log.py "$suppressed_conn_log"; then
     fail "suppressed-run conn.log is not the expected JSON connection record"
 fi
 
-# 9. Print the evidence needed to review this run from the CI log.
+# 9. HTTP X-Forwarded-For: a deterministic HTTP pcap with two XFF headers on
+#    one request and no XFF on a second connection. The checker asserts the
+#    exact joined value and that the non-XFF request has no xff field.
+section "Generate HTTP X-Forwarded-For pcap fixture"
+python3 tests/fixtures/make_http_pcap.py tests/fixtures/http.pcap
+[ -s tests/fixtures/http.pcap ] || fail "tests/fixtures/http.pcap is empty"
+
+section "Run Zeek against HTTP pcap with the nsmbit policy"
+http_out="$REPO_ROOT/tests/out-http"
+rm -rf "$http_out"
+mkdir -p "$http_out"
+if docker run --rm \
+    -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
+    -v "$http_out:/usr/local/zeek/logs" \
+    "$IMAGE_REF" -r /fixtures/http.pcap nsmbit \
+    >"$tmpdir/http.out" 2>"$tmpdir/http.err"; then
+    :
+else
+    http_rc=$?
+    cat "$tmpdir/http.out" "$tmpdir/http.err" >&2
+    fail "HTTP pcap run exited with code ${http_rc}"
+fi
+cat "$tmpdir/http.out" "$tmpdir/http.err"
+
+http_log="$http_out/http.log"
+if [ ! -f "$http_log" ]; then
+    ls -la "$http_out" >&2
+    fail "http.log was not created in the mounted log directory"
+fi
+[ -s "$http_log" ] || fail "http.log is empty"
+http_first_line="$(awk 'NF { print; exit }' "$http_log")"
+[ -n "$http_first_line" ] || fail "http.log has no non-empty lines"
+if [[ "$http_first_line" != "{"* ]]; then
+    printf '%s\n' "$http_first_line" >&2
+    fail "http.log is not JSON: first non-empty line does not start with '{'"
+fi
+if ! python3 tests/check_http_xff.py "$http_log"; then
+    fail "http.log does not contain the expected X-Forwarded-For field values"
+fi
+
+# 10. Print the evidence needed to review this run from the CI log.
 section "Evidence"
 docker image ls "$IMAGE"
 printf 'image ID (both tags): %s\n' "$version_id"
@@ -380,6 +420,8 @@ printf 'suppressed notice_alarm.log data lines: %s\n' "$(count_log_data_lines "$
 printf 'suppressed email-marker exists: no\n'
 printf 'suppressed conn.log contents:\n'
 cat "$suppressed_conn_log"
+printf 'http.log contents:\n'
+cat "$http_log"
 printf 'loaded scripts of interest:\n'
 grep -F \
     -e "${SITE_DIR}/local.zeek" \
