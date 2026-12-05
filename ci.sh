@@ -184,7 +184,12 @@ printf 'no-argument exit code: %s\n' "$noargs_rc"
 printf 'stock local.zeek sha256: %s\n' "$local_hash"
 printf 'MHR redef: %s\n' "$mhr_line"
 printf 'loaded scripts of interest:\n'
-grep -F -e "${SITE_DIR}/local.zeek" -e "${SITE_DIR}/nsmbit.zeek" "$loaded_scripts"
+grep -F \
+    -e "${SITE_DIR}/local.zeek" \
+    -e "${SITE_DIR}/nsmbit.zeek" \
+    -e "/usr/local/zeek/share/zeek/policy/frameworks/files/hash-all-files.zeek" \
+    -e "/usr/local/zeek/share/zeek/policy/frameworks/files/detect-MHR.zeek" \
+    "$loaded_scripts"
 printf 'conn.log line count: %s\n' "$(wc -l < "$conn_log")"
 printf 'conn.log contents:\n'
 cat "$conn_log"
