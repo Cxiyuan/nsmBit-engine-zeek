@@ -48,6 +48,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Assert uploader base and dependencies are pinned
+        run: |
+          set -euo pipefail
+          grep -Eq '^FROM python:3\.12-slim@sha256:[0-9a-f]{64}$' docker/uploader/Dockerfile
+          grep -Eq '^boto3==[0-9]' docker/uploader/requirements.txt
+          grep -Eq '^botocore==[0-9]' docker/uploader/requirements.txt
+
       - name: Build uploader image
         run: docker build -t nsmbit-uploader:test docker/uploader
 
