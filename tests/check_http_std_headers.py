@@ -105,7 +105,7 @@ def main(argv: list[str]) -> int:
         "req_sec_fetch_site": "same-origin",
         "cookie": "session=alpha",
         "authorization": "Auth-Scheme alpha-value",
-        "req_proxy_authorization": "Basic proxy-secret",
+        "req_proxy_authorization": "Basic cHJveHk6c2VjcmV0",
     }):
         return 1
     expected_req_extras = [

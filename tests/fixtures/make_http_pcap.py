@@ -324,7 +324,7 @@ BODY_CASES = [
                   "X-Custom-Multi: two",
                   "Cookie: session=alpha",
                   "Authorization: Auth-Scheme alpha-value",
-                  "Proxy-Authorization: Basic proxy-secret",
+                  "Proxy-Authorization: Basic cHJveHk6c2VjcmV0",
                   "X-Api-Key: api-key-secret",
               ],
               response_extra_headers=[

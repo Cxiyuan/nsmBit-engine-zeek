@@ -103,7 +103,7 @@ def main(argv: list[str]) -> int:
     sensitive_fields = {
         "cookie": "session=alpha",
         "authorization": "Auth-Scheme alpha-value",
-        "req_proxy_authorization": "Basic proxy-secret",
+        "req_proxy_authorization": "Basic cHJveHk6c2VjcmV0",
         "set_cookie": "session=beta; Path=/\ntheme=dark; HttpOnly",
     }
     for field, expected in sensitive_fields.items():

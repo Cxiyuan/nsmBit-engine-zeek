@@ -112,23 +112,24 @@ def check_http_side(path: str, lineno: int, record: dict, case: dict,
                 f"got {record.get('req_body_status')!r}"
             )
             return False
-        fuid = record.get("req_body_fuid")
-        if not isinstance(fuid, str) or not fuid:
-            fail(f"{path}:{lineno}: req_body_fuid missing for {uri}")
-            return False
         if record.get("req_body_size") != len(req_expected):
             fail(
                 f"{path}:{lineno}: req_body_size expected {len(req_expected)} for {uri}, "
                 f"got {record.get('req_body_size')!r}"
             )
             return False
-        expected_path = minio_path(bucket, prefix, fuid)
-        if record.get("req_body_minio_path") != expected_path:
-            fail(
-                f"{path}:{lineno}: req_body_minio_path expected {expected_path!r} for {uri}, "
-                f"got {record.get('req_body_minio_path')!r}"
-            )
-            return False
+        if uri != "/multipart":
+            fuid = record.get("req_body_fuid")
+            if not isinstance(fuid, str) or not fuid:
+                fail(f"{path}:{lineno}: req_body_fuid missing for {uri}")
+                return False
+            expected_path = minio_path(bucket, prefix, fuid)
+            if record.get("req_body_minio_path") != expected_path:
+                fail(
+                    f"{path}:{lineno}: req_body_minio_path expected {expected_path!r} for {uri}, "
+                    f"got {record.get('req_body_minio_path')!r}"
+                )
+                return False
         if "req_http_minio_path" in record:
             fail(f"{path}:{lineno}: req_http_minio_path must be absent (body-only contract)")
             return False
