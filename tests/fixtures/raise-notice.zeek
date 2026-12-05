@@ -24,6 +24,12 @@ event nsmbit_terminate()
 
 event zeek_init()
 	{
-	NOTICE([$note=NSMBit_Notice_Test, $msg="nsmbit notice suppression test"]);
+	# Pre-populate email_dest on purpose. The nsmbit policy deletes the
+	# ACTION_EMAIL action, which alone would make this a no-op. The pre-set
+	# address is still delivered by the priority -5 send hook unless the
+	# nsmbit priority -4 hook clears it first.
+	NOTICE([$note=NSMBit_Notice_Test,
+	        $msg="nsmbit notice suppression test",
+	        $email_dest=set("nsmbit-test@example.invalid")]);
 	schedule 1sec { nsmbit_terminate() };
 	}

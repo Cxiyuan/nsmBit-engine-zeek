@@ -200,6 +200,11 @@ printf '%s\n' "$mhr_line"
 #    is real; the suppression assertions only mean something because the
 #    control can produce the same outputs.
 #
+#    The fixture pre-populates $email_dest, which is delivered by the base
+#    priority -5 send hook even when ACTION_EMAIL is deleted. This exercises
+#    the nsmbit priority -4 clear hook: without it, the suppressed run would
+#    still send mail.
+#
 #    Zeek's Notice::email_notice_to() returns early while reading traces, so
 #    email cannot be produced in a -r run. The email control/suppression runs
 #    therefore use a script-only Zeek invocation (no -r/-i), which is the same
@@ -271,6 +276,7 @@ if ! grep -Fq "$notice_msg" "$control_email_marker"; then
     cat "$control_email_marker" >&2
     fail "control email-marker does not contain the synthetic notice message"
 fi
+printf 'pre-set email_dest was delivered by the send hook (control email-marker written)\n'
 
 section "Notice suppression: nsmbit policy produces no log, alarm, or email output"
 rm -rf "$suppressed_dir"
@@ -310,6 +316,7 @@ if [ -e "$suppressed_email_marker" ]; then
     fail "nsmbit policy invoked the fake sendmail (email-marker exists)"
 fi
 printf 'email-marker does not exist under the nsmbit policy\n'
+printf 'pre-set email_dest was cleared before send hook\n'
 
 for log_name in notice.log notice_alarm.log; do
     log_path="$suppressed_dir/$log_name"
