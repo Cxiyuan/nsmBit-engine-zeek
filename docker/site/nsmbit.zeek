@@ -219,6 +219,16 @@ redef record HTTP::Info += {
     # read; consumers must retry. The path is omitted for no-body entities.
     req_body_minio_path:  string &log &optional;
     resp_body_minio_path: string &log &optional;
+    # Full top-level request/response header lines, each terminated by CRLF,
+    # in wire order (original_name, falling back to name). Values are parsed,
+    # not byte-exact wire: header names may be upper-case and folded lines are
+    # unfolded. The terminating blank line is NOT included; a consumer
+    # reconstructs a message as start line + req_headers/resp_headers + CRLF +
+    # body. These blocks include raw Cookie/Set-Cookie/Authorization values
+    # (user-approved) and make http.log noticeably larger. header_order remains
+    # the compact name-only view.
+    req_headers:  string &log &optional;
+    resp_headers: string &log &optional;
 };
 
 # Join one more occurrence of a sensitive header onto the value already
@@ -349,6 +359,50 @@ event http_header(c: connection, is_orig: bool, name: string, value: string) &pr
         c$http$header_order += name;
     }
 
+# Serialize the complete top-level header block. http_all_headers is also
+# raised for headers of nested body entities (multipart parts), so only the
+# message-level entity is accepted: http_begin_entity runs when the top-level
+# message is constructed (depth 1), while nested entities are at depth >= 2.
+# A second guard on the field being unset keeps the first set per direction.
+event http_all_headers(c: connection, is_orig: bool, hlist: mime_header_list) &priority=0
+    {
+    if ( ! c?$http )
+        return;
+
+    if ( is_orig )
+        {
+        if ( c$http$orig_mime_depth != 1 || c$http?$req_headers )
+            return;
+        }
+    else
+        {
+        if ( c$http$resp_mime_depth != 1 || c$http?$resp_headers )
+            return;
+        }
+
+    local lines: vector of string = vector();
+    local i: count = 1;
+    local n: count = |hlist|;
+    # ToHeaderTable() assigns contiguous keys 1..n, so this preserves the
+    # original header order even though mime_header_list is a table.
+    while ( i <= n )
+        {
+        if ( i in hlist )
+            {
+            local h = hlist[i];
+            local header_name = |h$original_name| > 0 ? h$original_name : h$name;
+            lines += fmt("%s: %s\r\n", header_name, h$value);
+            }
+        ++i;
+        }
+
+    local block = join_string_vec(lines, "");
+    if ( is_orig )
+        c$http$req_headers = block;
+    else
+        c$http$resp_headers = block;
+    }
+
 # Record body references before base HTTP writes http.log at priority -5.
 # base/protocols/http/main.zeek sets request_body_len/response_body_len at
 # priority 5, and http entity files exist (with fuids) by the time a message
@@ -412,9 +466,16 @@ event http_reply(c: connection, version: string, code: count, reason: string) &p
 #
 # FileExtract (loaded above) extracts every HTTP file and adds:
 #   extracted         - relative filename under FileExtract::prefix
-#   extracted_size    - bytes written to disk
+#   extracted_size    - only set when a limit cuts the file off; absent for
+#                       complete extraction (see note below)
 #   extracted_cutoff  - true only if a deployment re-imposed a limit
 # Flink's read path is FileExtract::prefix + files.log.extracted.
+#
+# NOTE: the stock extract policy sets extracted_size only in
+# file_extraction_limit (i.e. extracted_cutoff=true). With default_limit=0 and
+# a complete body it is absent. Do not fabricate it: validate a complete body
+# using total_bytes/seen_bytes and the host file's actual size, plus sha256.
+# For a cutoff file, extracted_size is the limit that was applied.
 #
 # Files::Info$sha256 already holds the SHA256 of every file, including HTTP
 # request and response bodies, because the stock local.zeek loads
