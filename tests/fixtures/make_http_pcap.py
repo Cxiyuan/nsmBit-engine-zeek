@@ -10,7 +10,10 @@ Connections to 192.0.2.20:80:
   * 192.0.2.10:40004 sends /keepalive-1 then /keepalive-2 on one connection
     (20ms and 30ms reply latencies respectively);
   * 192.0.2.10:40005 sends an HTTP/1.0 request to /version-probe and gets an
-    HTTP/1.1 response.
+    HTTP/1.1 response;
+  * 192.0.2.10:40100+ carries the Phase 2 body-extraction matrix: form/JSON/XML,
+    text/HTML, static JS/CSS/PNG/font/video, error responses, binary,
+    serialized, multipart (20 parts), gzip/deflate/br/zstd, 3xx/204/empty.
 
 Only the Python standard library is used. IPv4/TCP checksums and sequence
 numbers are computed so Zeek accepts the packets without -C.
@@ -18,8 +21,10 @@ numbers are computed so Zeek accepts the packets without -C.
 
 from __future__ import annotations
 
+import gzip
 import struct
 import sys
+import zlib
 
 PCAP_MAGIC = 0xA1B2C3D4
 PCAP_VERSION_MAJOR = 2
@@ -148,6 +153,246 @@ VERSION_REQUEST = (
     b"User-Agent: nsmbit-test\r\n"
     b"\r\n"
 )
+
+# ---------------------------------------------------------------------------
+# Phase 2 body-extraction matrix.
+#
+# Every case is a separate TCP connection. The request/response bytes are
+# generated here and imported by the checkers, so expected extracted bodies,
+# sha256 and entropy are computed from the exact wire bytes.
+# ---------------------------------------------------------------------------
+
+
+def repeat_to_length(seed: bytes, length: int) -> bytes:
+    if not seed:
+        raise ValueError("seed must be non-empty")
+    return (seed * ((length // len(seed)) + 1))[:length]
+
+
+FORM_BODY = repeat_to_length(b"field=nsmbit-form-value&", 8192)
+JSON_BODY = repeat_to_length(b'{"key":"nsmbit-json-value"}\n', 16384)
+XML_BODY = repeat_to_length(b"<item>nsmbit-xml-value</item>\n", 16384)
+TEXT_BODY = repeat_to_length(b"nsmbit text body 0123456789abcdef\n", 8192)
+HTML_BODY = repeat_to_length(b"<p>nsmbit html body</p>\n", 8192)
+JS_BODY = repeat_to_length(b"console.log('nsmbit js');\n", 4096)
+CSS_BODY = repeat_to_length(b".nsmbit { color: #123456; }\n", 4096)
+PNG_BODY = b"\x89PNG\r\n\x1a\n" + repeat_to_length(b"nsmbit-png-", 1024)
+FONT_BODY = b"wOF2" + repeat_to_length(b"nsmbit-font-", 1024)
+VIDEO_BODY = b"\x00\x00\x00\x18ftypmp42" + repeat_to_length(b"nsmbit-video-", 2048)
+ERROR_BODY = repeat_to_length(b"nsmbit internal error body ", 32768)
+BINARY_BODY = bytes([0x00, 0xFF, 0x01]) + repeat_to_length(b"nsmbit-binary-", 250)
+SERIALIZED_BODY = bytes([0xAC, 0xED, 0x00, 0x05]) + repeat_to_length(b"nsmbit-serialized-", 512)
+
+GZIP_PLAINTEXT = repeat_to_length(b"nsmbit-gzip-plaintext-0123456789abcdef", 8192)
+DEFLATE_PLAINTEXT = repeat_to_length(b"nsmbit-deflate-plaintext-0123456789abcdef", 8192)
+GZIP_UPLOAD_PLAINTEXT = repeat_to_length(b"nsmbit-gzip-upload-0123456789abcdef", 4096)
+GZIP_BODY = gzip.compress(GZIP_PLAINTEXT, mtime=0)
+DEFLATE_BODY = zlib.compress(DEFLATE_PLAINTEXT)
+GZIP_UPLOAD_BODY = gzip.compress(GZIP_UPLOAD_PLAINTEXT, mtime=0)
+BR_BODY = b"\x1b\x2e\x00\x00" + repeat_to_length(b"nsmbit-br-raw-", 1024)
+ZSTD_BODY = b"\x28\xb5\x2f\xfd" + repeat_to_length(b"nsmbit-zstd-raw-", 1024)
+REDIRECT_BODY = b"nsmbit-redirect-body"
+
+MULTIPART_BOUNDARY = "nsmbit-boundary"
+MULTIPART_FILE_BODY = repeat_to_length(b"nsmbit-upload-part-0123456789abcdef", 4096)
+MULTIPART_PART_VALUES = [f"value-{index}".encode() for index in range(20)]
+
+
+def build_multipart_body() -> bytes:
+    parts = []
+    for index in range(20):
+        parts.append(
+            (
+                f"--{MULTIPART_BOUNDARY}\r\n"
+                f'Content-Disposition: form-data; name="field{index}"\r\n'
+                f"\r\n"
+                f"value-{index}\r\n"
+            ).encode()
+        )
+    parts.insert(
+        5,
+        (
+            f"--{MULTIPART_BOUNDARY}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="upload.bin"\r\n'
+            "Content-Type: application/octet-stream\r\n"
+            "\r\n"
+        ).encode()
+        + MULTIPART_FILE_BODY
+        + b"\r\n",
+    )
+    parts.append(f"--{MULTIPART_BOUNDARY}--\r\n".encode())
+    return b"".join(parts)
+
+
+MULTIPART_BODY = build_multipart_body()
+
+STATUS_REASONS = {
+    200: "OK",
+    204: "No Content",
+    302: "Found",
+    500: "Internal Server Error",
+}
+
+
+def http_request(method: str, uri: str, headers: list[str], body: bytes,
+                 content_encoding: str | None = None) -> bytes:
+    lines = [f"{method} {uri} HTTP/1.1", "Host: example.test", "User-Agent: nsmbit-test"]
+    if body:
+        lines.append(f"Content-Length: {len(body)}")
+    if content_encoding:
+        lines.append(f"Content-Encoding: {content_encoding}")
+    lines.extend(headers)
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body
+
+
+def http_response(status: int, body: bytes, content_type: str = "text/plain",
+                  content_encoding: str | None = None,
+                  extra_headers: list[str] | None = None) -> bytes:
+    lines = [f"HTTP/1.1 {status} {STATUS_REASONS[status]}"]
+    if body:
+        lines.append(f"Content-Type: {content_type}")
+        lines.append(f"Content-Length: {len(body)}")
+        if content_encoding:
+            lines.append(f"Content-Encoding: {content_encoding}")
+    elif status == 200:
+        lines.append("Content-Length: 0")
+    lines.extend(extra_headers or [])
+    lines.append("Connection: close")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body
+
+
+def body_case(name, port, method, uri, request_body, response_status, response_body,
+              response_content_type="text/plain", request_headers=None,
+              req_encoding=None, resp_encoding=None,
+              response_extra_headers=None,
+              expected_req=None, expected_resp=None):
+    if expected_req is None:
+        expected_req = request_body if request_body else None
+    if expected_resp is None:
+        expected_resp = response_body if response_body else None
+    return {
+        "name": name,
+        "port": port,
+        "method": method,
+        "uri": uri,
+        "request_body": request_body,
+        "response_status": response_status,
+        "response_body": response_body,
+        "response_content_type": response_content_type,
+        "request_headers": request_headers or [],
+        "response_extra_headers": response_extra_headers or [],
+        "req_encoding": req_encoding,
+        "resp_encoding": resp_encoding,
+        "expected_req": expected_req,
+        "expected_resp": expected_resp,
+    }
+
+
+def build_case_request(case: dict) -> bytes:
+    return http_request(
+        case["method"], case["uri"], case["request_headers"],
+        case["request_body"], case["req_encoding"],
+    )
+
+
+def build_case_response(case: dict) -> bytes:
+    return http_response(
+        case["response_status"], case["response_body"],
+        case["response_content_type"], case["resp_encoding"],
+        case["response_extra_headers"],
+    )
+
+
+BODY_CASES = [
+    body_case("form", 40100, "POST", "/form", FORM_BODY, 200, b"OK",
+              request_headers=[
+                  "Content-Type: application/x-www-form-urlencoded",
+                  "Accept: text/html",
+                  "Accept-Encoding: gzip",
+                  "Accept-Encoding: deflate",
+                  "Cache-Control: no-cache",
+                  "Connection: keep-alive",
+                  "If-Modified-Since: Wed, 01 Jan 2025 00:00:00 GMT",
+                  "If-None-Match: \"etag-req\"",
+                  "Range: bytes=0-99",
+                  "X-Forwarded-Proto: https",
+                  "X-Requested-With: XMLHttpRequest",
+                  "Sec-Fetch-Site: same-origin",
+                  "X-Test-Request: x-value",
+                  "X-Company-Trace: company-123",
+                  "X-Custom-Multi: one",
+                  "X-Custom-Multi: two",
+                  "Cookie: session=alpha",
+                  "Authorization: Auth-Scheme alpha-value",
+                  "Proxy-Authorization: Basic cHJveHk6c2VjcmV0",
+                  "X-Api-Key: api-key-secret",
+              ],
+              response_extra_headers=[
+                  "Server: nsmbit-test",
+                  "Date: Mon, 01 Jan 2024 00:00:00 GMT",
+                  "ETag: \"etag-resp\"",
+                  "Vary: Accept-Encoding",
+                  "Access-Control-Allow-Origin: https://example.test",
+                  "Access-Control-Allow-Methods: GET, POST",
+                  "Strict-Transport-Security: max-age=31536000",
+                  "Content-Security-Policy: default-src 'self'",
+                  "X-Frame-Options: DENY",
+                  "X-Company-Response: company-r1",
+                  "Set-Cookie: session=beta; Path=/",
+                  "Set-Cookie: theme=dark; HttpOnly",
+              ]),
+    body_case("json", 40101, "POST", "/json", JSON_BODY, 200, b"OK",
+              request_headers=["Content-Type: application/json"]),
+    body_case("xml", 40102, "POST", "/xml", XML_BODY, 200, b"OK",
+              request_headers=["Content-Type: application/xml"]),
+    body_case("text", 40103, "GET", "/text", b"", 200, TEXT_BODY,
+              response_content_type="text/plain"),
+    body_case("html", 40104, "GET", "/html", b"", 200, HTML_BODY,
+              response_content_type="text/html"),
+    body_case("js", 40105, "GET", "/app.js", b"", 200, JS_BODY,
+              response_content_type="application/javascript"),
+    body_case("css", 40106, "GET", "/app.css", b"", 200, CSS_BODY,
+              response_content_type="text/css"),
+    body_case("png", 40107, "GET", "/image.png", b"", 200, PNG_BODY,
+              response_content_type="image/png"),
+    body_case("font", 40108, "GET", "/font.woff2", b"", 200, FONT_BODY,
+              response_content_type="font/woff2"),
+    body_case("video", 40109, "GET", "/video.mp4", b"", 200, VIDEO_BODY,
+              response_content_type="video/mp4"),
+    body_case("error", 40110, "GET", "/error", b"", 500, ERROR_BODY,
+              response_content_type="text/plain"),
+    body_case("binary", 40111, "POST", "/binary", BINARY_BODY, 200, b"OK",
+              request_headers=["Content-Type: application/octet-stream"]),
+    body_case("serialized", 40112, "POST", "/serialized", SERIALIZED_BODY, 200, b"OK",
+              request_headers=["Content-Type: application/x-java-serialized-object"]),
+    body_case("multipart", 40113, "POST", "/multipart", MULTIPART_BODY, 200, b"OK",
+              request_headers=[
+                  f"Content-Type: multipart/form-data; boundary={MULTIPART_BOUNDARY}",
+              ]),
+    body_case("gzip-upload", 40114, "POST", "/gzip-upload", GZIP_UPLOAD_BODY, 200, b"OK",
+              request_headers=["Content-Type: application/octet-stream"],
+              req_encoding="gzip", expected_req=GZIP_UPLOAD_PLAINTEXT),
+    body_case("br-upload", 40115, "POST", "/br-upload", BR_BODY, 200, b"OK",
+              request_headers=["Content-Type: application/octet-stream"],
+              req_encoding="br", expected_req=BR_BODY),
+    body_case("gzip", 40116, "GET", "/gzip", b"", 200, GZIP_BODY,
+              response_content_type="text/plain", resp_encoding="gzip",
+              expected_resp=GZIP_PLAINTEXT),
+    body_case("deflate", 40117, "GET", "/deflate", b"", 200, DEFLATE_BODY,
+              response_content_type="text/plain", resp_encoding="deflate",
+              expected_resp=DEFLATE_PLAINTEXT),
+    body_case("br", 40118, "GET", "/br", b"", 200, BR_BODY,
+              response_content_type="application/octet-stream", resp_encoding="br",
+              expected_resp=BR_BODY),
+    body_case("zstd", 40119, "GET", "/zstd", b"", 200, ZSTD_BODY,
+              response_content_type="application/octet-stream", resp_encoding="zstd",
+              expected_resp=ZSTD_BODY),
+    body_case("redirect", 40120, "GET", "/redirect", b"", 302, REDIRECT_BODY,
+              response_content_type="text/plain",
+              response_extra_headers=["Location: /target"]),
+    body_case("nocontent", 40121, "GET", "/nocontent", b"", 204, b""),
+    body_case("empty", 40122, "GET", "/empty", b"", 200, b""),
+]
 
 # Per-packet timestamp deltas in microseconds.
 NORMAL_DELTAS_US = [
@@ -301,6 +546,18 @@ def build_pcap() -> tuple[bytes, int, int]:
         ),
         (connection_frames(40005, 6000, 15000, VERSION_REQUEST, RESPONSE), NORMAL_DELTAS_US, 1),
     ]
+
+    for case in BODY_CASES:
+        request = build_case_request(case)
+        response = build_case_response(case)
+        connections.append((
+            connection_frames(
+                case["port"], 20000 + case["port"], 30000 + case["port"],
+                request, response,
+            ),
+            NORMAL_DELTAS_US,
+            1,
+        ))
 
     packets = []
     start_us = 0
