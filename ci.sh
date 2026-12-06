@@ -660,6 +660,12 @@ assert_json_log "$phase4_out/conn.log"
 python3 tests/_phase4_diag.py "$REPO_ROOT/tests/fixtures/protocol-gaps.pcap"
 printf 'phase4 conn.log redis connection record:\n'
 awk '/"id.orig_p":40600/' "$phase4_out/conn.log"
+printf 'phase4 conn.log SMB1 connection record:\n'
+awk '/"id.orig_p":40503/' "$phase4_out/conn.log"
+printf 'phase4 smb_mapping.log:\n'
+if [ -f "$phase4_out/smb_mapping.log" ]; then cat "$phase4_out/smb_mapping.log"; else printf '(not created)\n'; fi
+printf 'phase4 smb_files.log:\n'
+if [ -f "$phase4_out/smb_files.log" ]; then cat "$phase4_out/smb_files.log"; else printf '(not created)\n'; fi
 printf 'phase4 logs directory:\n'
 ls -la "$phase4_out"
 printf 'phase4 ntlm.log:\n'
