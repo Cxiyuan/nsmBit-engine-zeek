@@ -369,61 +369,106 @@ def smb2_logon(user: str = "user", password: str = "password") -> bytes:
     return segment
 
 
-def mysql_handshake(v10: bool = True, user: str = "user", password: str = "password",
-                    database: str = "db", tls: bool = False) -> bytes:
-    body = b""
-    if v10:
-        body += struct.pack("!B", 0x0A)
-        body += struct.pack("!I", 6) + b"5.7.44"
-        body += struct.pack("!I", 0x246A)
-        auth_plugin = "caching_sha2_password"
-        body += struct.pack("!I", 1 + len(auth_plugin)) + auth_plugin.encode()
-        body += b"\x00"
-        body += b"\x00" * 10
-        body += b"\x00"
-        body += struct.pack("!HH", 0, 0)
-        body += struct.pack("!HH", 0, 0)
-        body += struct.pack("!HH", 0, 0)
-        body += struct.pack("!I", 16777215)
-        body += b"\x00"
-        body += struct.pack("!HH", 0, 0)
-        body += struct.pack("!HH", 0, 0)
-        # auth_plugin_data_part_2 / server_public_key (empty for best effort)
-        body += struct.pack("!I", 16777215) + b"\x00" + struct.pack("!HH", 0, 0)
-        body += struct.pack("!HH", 0, 0)
-        if tls:
-            body += b"\x00" + b"server-public-key"
-        body += struct.pack("!I", 16777215) + b"\x00" + struct.pack("!HH", 0, 0)
-        body += struct.pack("!HH", 0, 0)
-        # auth_plugin_data_part_3 / server_public_key (empty for best effort)
-        body += struct.pack("!I", 16777215) + b"\x00" + struct.pack("!HH", 0, 0)
-        body += struct.pack("!HH", 0, 0)
-    else:
-        body += struct.pack("!B", 0x01)
-        body += struct.pack("!I", 2) + b"5.7.44"
-        body += struct.pack("!I", 0x246A)
-        body += b""
-        body += b"\x00" * 10
-        body += struct.pack("!HH", 0, 0)
-        body += struct.pack("!HH", 0, 0)
-        body += struct.pack("!I", 16777215) + b"\x00" + struct.pack("!HH", 0, 0)
-        body += struct.pack("!HH", 0, 0)
-    return b"\x0a" + pg_len(len(body)) + body
+# ---------------------------------------------------------------------------
+# MySQL: packets use a 3-byte little-endian payload length + 1-byte sequence
+# number. The server sends HandshakeV10 first, the client answers with
+# HandshakeResponse41, then commands run with sequence 0/1.
+# ---------------------------------------------------------------------------
+
+MYSQL_CAPABILITIES = 0x00088208  # LONG_PASSWORD|CONNECT_WITH_DB|PROTOCOL_41|SECURE_CONNECTION|PLUGIN_AUTH
 
 
-def mysql_command(command: int, payload: bytes) -> bytes:
-    body = struct.pack("!B", command) + pg_len(len(payload)) + payload
-    return b"\x0a" + pg_len(len(body)) + body
+def mysql_packet(sequence: int, payload: bytes) -> bytes:
+    return struct.pack("<I", len(payload))[:3] + bytes([sequence & 0xFF]) + payload
 
 
-def mysql_frames(user: str = "user", password: str = "password", database: str = "db") -> list[bytes]:
-    segments = [
-        (FLAG_PSH | FLAG_ACK, mysql_handshake(v10=True, user=user, password=password,
-                                               database=database, tls=False)),
-        (FLAG_PSH | FLAG_ACK, mysql_command(2, database.encode() + b"\x00")),
-        (FLAG_PSH | FLAG_ACK, mysql_command(3, b"SELECT 1")),
+def mysql_lenenc_str(value: bytes) -> bytes:
+    if len(value) < 0xFB:
+        return bytes([len(value)]) + value
+    raise ValueError("value too long for minimal lenenc string")
+
+
+def mysql_server_handshake(connection_id: int = 1) -> bytes:
+    auth_plugin = b"mysql_native_password"
+    auth_data = b"12345678901234567890"  # 20 bytes
+    payload = b"\x0a" + b"5.7.44\x00"
+    payload += struct.pack("<I", connection_id)
+    payload += auth_data[:8] + b"\x00"
+    payload += struct.pack("<H", MYSQL_CAPABILITIES & 0xFFFF)
+    payload += b"\x21"  # utf8_general_ci
+    payload += struct.pack("<H", 0x0002)  # SERVER_STATUS_AUTOCOMMIT
+    payload += struct.pack("<H", (MYSQL_CAPABILITIES >> 16) & 0xFFFF)
+    payload += bytes([21])
+    payload += b"\x00" * 10
+    payload += auth_data[8:] + b"\x00"
+    payload += auth_plugin + b"\x00"
+    return mysql_packet(0, payload)
+
+
+def mysql_client_handshake_response(user: str = "user", database: str = "db") -> bytes:
+    payload = struct.pack("<I", MYSQL_CAPABILITIES)
+    payload += struct.pack("<I", 16777215)
+    payload += b"\x21" + b"\x00" * 23
+    payload += user.encode() + b"\x00"
+    payload += b"\x00"  # empty auth response
+    payload += database.encode() + b"\x00"
+    payload += b"mysql_native_password\x00"
+    return mysql_packet(1, payload)
+
+
+def mysql_ok_packet(sequence: int) -> bytes:
+    payload = b"\x00" + b"\x00" + b"\x00" + struct.pack("<H", 0x0002) + struct.pack("<H", 0)
+    return mysql_packet(sequence, payload)
+
+
+def mysql_error_packet(sequence: int, code: int = 1064,
+                       sqlstate: bytes = b"42000", message: bytes = b"parse error") -> bytes:
+    payload = b"\xff" + struct.pack("<H", code) + b"#" + sqlstate + message
+    return mysql_packet(sequence, payload)
+
+
+def mysql_command_packet(sequence: int, command: int, payload: bytes = b"") -> bytes:
+    return mysql_packet(sequence, bytes([command]) + payload)
+
+
+def mysql_result_set(sequence_start: int) -> list[bytes]:
+    """One column and one row; returns server packets starting at sequence_start."""
+    packets = []
+    seq = sequence_start
+    packets.append(mysql_packet(seq, b"\x01"))  # column count
+    seq += 1
+    col = (mysql_lenenc_str(b"def") + mysql_lenenc_str(b"") + mysql_lenenc_str(b"")
+           + mysql_lenenc_str(b"") + mysql_lenenc_str(b"1") + mysql_lenenc_str(b"1")
+           + b"\x0c" + struct.pack("<H", 0x21) + struct.pack("<I", 1)
+           + b"\x08" + struct.pack("<H", 0) + b"\x00" + b"\x00\x00")
+    packets.append(mysql_packet(seq, col))
+    seq += 1
+    packets.append(mysql_packet(seq, b"\xfe" + struct.pack("<H", 0) + struct.pack("<H", 0x0002)))
+    seq += 1
+    packets.append(mysql_packet(seq, mysql_lenenc_str(b"1")))  # row
+    seq += 1
+    packets.append(mysql_packet(seq, b"\xfe" + struct.pack("<H", 0) + struct.pack("<H", 0x0002)))
+    return packets
+
+
+def mysql_frames(user: str = "user", database: str = "db") -> list[bytes]:
+    exchanges = [
+        (False, FLAG_PSH | FLAG_ACK, mysql_server_handshake()),
+        (True, FLAG_PSH | FLAG_ACK, mysql_client_handshake_response(user, database)),
+        (False, FLAG_PSH | FLAG_ACK, mysql_ok_packet(2)),
+        # COM_INIT_DB (2) sets the session database.
+        (True, FLAG_PSH | FLAG_ACK, mysql_command_packet(0, 2, database.encode())),
+        (False, FLAG_PSH | FLAG_ACK, mysql_ok_packet(1)),
+        # COM_QUERY (3) returns one row.
+        (True, FLAG_PSH | FLAG_ACK, mysql_command_packet(0, 3, b"SELECT 1")),
     ]
-    return write_segments(40602, 1000, 5000, segments, server_port=3306)
+    for packet in mysql_result_set(1):
+        exchanges.append((False, FLAG_PSH | FLAG_ACK, packet))
+    # Second COM_QUERY returns an error so error_code is observable.
+    exchanges.append((True, FLAG_PSH | FLAG_ACK,
+                      mysql_command_packet(0, 3, b"SELECT broken")))
+    exchanges.append((False, FLAG_PSH | FLAG_ACK, mysql_error_packet(1)))
+    return session_frames(40602, 1000, 5000, exchanges, server_port=3306)
 
 
 def vlan_frames() -> tuple[list[bytes], list[bytes]]:

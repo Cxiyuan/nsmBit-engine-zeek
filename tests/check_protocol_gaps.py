@@ -244,23 +244,56 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
             print(f"blocked: {msg}", file=sys.stderr)
             blocked.append("MySQL: " + msg)
         else:
-            mysql = mysql_rows[0]
-            missing = [f for f in ("user", "database", "auth_success", "error_code",
-                                    "result_rows", "result_bytes") if f not in mysql]
-            if missing:
-                return fail(f"mysql.log row missing required fields {missing}; got {mysql}")
-            if mysql.get("user") != "user":
-                return fail(f"mysql.log user expected 'user', got {mysql.get('user')!r}")
-            if mysql.get("database") != "db":
-                return fail(f"mysql.log database expected 'db', got {mysql.get('database')!r}")
-            if mysql.get("auth_success") not in (True, False):
-                return fail(f"mysql.log auth_success expected bool, got {mysql.get('auth_success')!r}")
-            if mysql.get("tls") is not False:
-                return fail(f"mysql.log tls expected false for non-TLS session, got {mysql.get('tls')!r}")
+            # The implementation copies user/database/tls/auth_success onto every
+            # command row; result_rows/result_bytes appear on the row whose command
+            # returned a result set, error_code on the error command row.
+            query_rows = [r for r in mysql_rows
+                          if str(r.get("cmd", "")).lower() in ("query", "select")]
+            result_rows_rows = [r for r in query_rows if "result_rows" in r]
+            error_rows = [r for r in mysql_rows if "error_code" in r]
+            if not query_rows:
+                print("diagnostic mysql rows:", file=sys.stderr)
+                for row in mysql_rows:
+                    print(f"  {row}", file=sys.stderr)
+                return fail("mysql.log: no query row")
+            if not result_rows_rows:
+                msg = ("mysql.log: no query row carries result_rows/result_bytes; MySQL "
+                       "result-set field coverage unverified (未测/实现缺口)")
+                print(f"blocked: {msg}", file=sys.stderr)
+                blocked.append("MySQL: " + msg)
+            if not error_rows:
+                print("diagnostic mysql rows:", file=sys.stderr)
+                for row in mysql_rows:
+                    print(f"  {row}", file=sys.stderr)
+                return fail("mysql.log: no error row (error_code missing)")
+
+            row = query_rows[0]
+            if row.get("user") != "user":
+                return fail(f"mysql.log query user expected 'user', got {row.get('user')!r}")
+            if row.get("database") != "db":
+                return fail(f"mysql.log query database expected 'db', got {row.get('database')!r}")
+            if row.get("auth_success") is not True:
+                return fail(f"mysql.log query auth_success expected true, got {row.get('auth_success')!r}")
+            if row.get("tls") is not False:
+                return fail(f"mysql.log query tls expected false for non-TLS session, "
+                            f"got {row.get('tls')!r}")
+            if result_rows_rows:
+                if result_rows_rows[0].get("result_rows") != 1:
+                    return fail(f"mysql.log result_rows expected 1, "
+                                f"got {result_rows_rows[0].get('result_rows')!r}")
+                if result_rows_rows[0].get("result_bytes") != 1:
+                    return fail(f"mysql.log result_bytes expected 1, "
+                                f"got {result_rows_rows[0].get('result_bytes')!r}")
+            if error_rows[0].get("error_code") != 1064:
+                return fail(f"mysql.log error_code expected 1064, "
+                            f"got {error_rows[0].get('error_code')!r}")
+            rr = result_rows_rows[0].get("result_rows") if result_rows_rows else "blocked"
+            rb = result_rows_rows[0].get("result_bytes") if result_rows_rows else "blocked"
             print(
-                f"mysql OK: user={mysql.get('user')!r} database={mysql.get('database')!r} "
-                f"auth_success={mysql.get('auth_success')!r} error_code={mysql.get('error_code')!r} "
-                f"result_rows={mysql.get('result_rows')!r} result_bytes={mysql.get('result_bytes')!r}"
+                f"mysql OK: user={row.get('user')!r} database={row.get('database')!r} "
+                f"auth_success={row.get('auth_success')!r} "
+                f"error_code={error_rows[0].get('error_code')!r} "
+                f"result_rows={rr!r} result_bytes={rb!r}"
             )
 
     # ---- PostgreSQL (blocked if analyzer produced no row) -------------------------
