@@ -1357,6 +1357,11 @@ event mysql_result_row(c: connection, row: string_vec) &priority=0
 # --- PostgreSQL -------------------------------------------------------------
 redef record PostgreSQL::State += {
     auth_pending: bool &default=F;
+    # Set once authentication has begun: the first authentication_request has
+    # selected the method, or an error_response has ended the attempt. Later
+    # steps of multi-step authentication (SASLContinue/SASLFinal,
+    # GSSAPIContinue) must not overwrite the selected method.
+    auth_started: bool &default=F;
     query_start: time &optional;
     # Authentication context persists across records so every postgresql.log
     # row for this connection can carry auth_method/auth_success.
@@ -1367,7 +1372,7 @@ redef record PostgreSQL::State += {
 redef record PostgreSQL::Info += {
     # SSL negotiation result: true if the server accepted TLS ("S").
     tls: bool &log &optional;
-    # Last authentication request method, if observed.
+    # Authentication method selected by the initial authentication request.
     auth_method: string &log &optional;
     # Authentication result, when authentication_ok/error is observable.
     auth_success: bool &log &optional;
@@ -1405,9 +1410,22 @@ event PostgreSQL::authentication_request(c: connection, identifier: count, data:
     {
     if ( ! c?$postgresql || ! c?$postgresql_state )
         return;
+    # Multi-step authentication raises one request per step: SCRAM-SHA-256 is
+    # SASL(10) -> SASLContinue(11) -> SASLFinal(12), GSSAPI is GSSAPI(7) ->
+    # GSSAPIContinue(8). Only the first request selects the authentication
+    # method; continuation steps must not replace it, otherwise every later
+    # postgresql.log row would report SASLFinal/SASLContinue instead of the
+    # real method. auth_started also stays set after a failed attempt so a
+    # later request cannot overwrite what was actually attempted.
+    if ( c$postgresql_state$auth_started )
+        {
+        c$postgresql_state$auth_pending = T;
+        return;
+        }
     local method = PostgreSQL::auth_ids[identifier];
     c$postgresql$auth_method = method;
     c$postgresql_state$auth_method = method;
+    c$postgresql_state$auth_started = T;
     c$postgresql_state$auth_pending = T;
     }
 
@@ -1418,6 +1436,7 @@ event PostgreSQL::authentication_ok(c: connection) &priority=-1
     c$postgresql$auth_success = T;
     c$postgresql_state$auth_success = T;
     c$postgresql_state$auth_pending = F;
+    c$postgresql_state$auth_started = T;
     }
 
 event PostgreSQL::error_response_identified_field(c: connection, code: string, value: string) &priority=-1
@@ -1431,6 +1450,9 @@ event PostgreSQL::error_response(c: connection) &priority=5
     if ( ! c?$postgresql || ! c?$postgresql_state )
         return;
     copy_pg_auth(c);
+    # A failed authentication ends the attempt; keep auth_started set so a
+    # later authentication_request cannot replace the attempted method.
+    c$postgresql_state$auth_started = T;
     if ( c$postgresql_state$auth_pending )
         {
         c$postgresql$auth_success = F;
