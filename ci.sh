@@ -689,7 +689,9 @@ printf 'phase4 redis capture_redis_auth=F run: see Phase 5 below (auth_value mus
 #      analyzer reliably (SMB1 produced no row, SMB2 NTLM did not trigger), so
 #      SMB1/SMB2 use the upstream Zeek v9.0.1 btest traces committed under
 #      tests/fixtures/. Each trace gets its own Zeek run and log directory, and
-#      the checker treats missing SMB fields as hard failures.
+#      the checker treats missing SMB fields as hard failures. The traces carry
+#      NIC-offload checksums (Zeek warns and drops them by default), so both
+#      runs use -C like the upstream btest harness; -C only ignores checksums.
 section "Phase 4 SMB1 trace coverage (raw_ntlm_in_smb.pcap)"
 smb1_out="$REPO_ROOT/tests/out-phase4-smb1"
 rm -rf "$smb1_out"
@@ -697,7 +699,7 @@ mkdir -p "$smb1_out"
 if docker run --rm \
     -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
     -v "$smb1_out:/usr/local/zeek/logs" \
-    "$IMAGE_REF" -r /fixtures/raw_ntlm_in_smb.pcap nsmbit \
+    "$IMAGE_REF" -C -r /fixtures/raw_ntlm_in_smb.pcap nsmbit \
     >"$tmpdir/phase4-smb1.out" 2>"$tmpdir/phase4-smb1.err"; then
     :
 else
@@ -724,7 +726,7 @@ mkdir -p "$smb2_out"
 if docker run --rm \
     -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
     -v "$smb2_out:/usr/local/zeek/logs" \
-    "$IMAGE_REF" -r /fixtures/smb2_100_small_files.pcap nsmbit \
+    "$IMAGE_REF" -C -r /fixtures/smb2_100_small_files.pcap nsmbit \
     >"$tmpdir/phase4-smb2.out" 2>"$tmpdir/phase4-smb2.err"; then
     :
 else
