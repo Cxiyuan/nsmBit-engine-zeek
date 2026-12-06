@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
 """Validate Phase 4 protocol-gap P1 fields in conn.log and engine logs.
 
-Protocol coverage implemented in docker/site/nsmbit.zeek (P1):
+Protocol coverage (P1):
   * conn   -> conn.log: vlan / inner_vlan (from conn/vlan-logging.zeek)
-  * SMB    -> smb_cmd.log: command/sub_command/status/username etc.
+  * SMB    -> smb_cmd.log: command/sub_command/status/rtt/version/tree/
+             tree_service/username, verified from the upstream Zeek v9.0.1
+             btest traces committed in tests/fixtures/.
   * MySQL  -> mysql.log: user/database/tls/auth_success/error_code/result_rows/result_bytes
   * PostgreSQL -> postgresql.log: user/database/tls/auth_method/auth_success/error_code/query_duration
   * Redis  -> redis.log: acl_user/client_name/db_index/tls/error_code/auth_value
   * TLS    -> ssl.log: validation_status, cert_chain_fps, cert_chain_fuids/
-             client_cert_chain_fuids (derived from cert chain, unset when empty)
+             client_cert_chain_fuids (unset when empty)
 
-Two modes:
+Modes:
   * `--vlan <conn.log>`   : assert conn.log vlan/inner_vlan for 802.1Q and
     control (no-VLAN) connections.
-  * `--engine <conn.log> <logs_dir>` : assert protocol fields for the session
-    established by tests/fixtures/make_protocol_gaps_pcap.py. Required fields
-    are asserted exactly when a session row exists; when the analyzer does not
-    produce a row (best-effort minimal frames not accepted) the test reports
-    未测/实现缺口 rather than fabricating a pass.
+  * `--engine <conn.log> <logs_dir>` : assert MySQL/PostgreSQL/Redis/TLS fields
+    for the sessions established by
+    tests/fixtures/make_protocol_gaps_pcap.py.
+  * `--smb1 <logs_dir>` / `--smb2 <logs_dir>` : assert SMB1/SMB2 fields from
+    the smb_cmd.log produced by the upstream Zeek btest traces
+    (raw_ntlm_in_smb.pcap / smb2_100_small_files.pcap).
+  * `--redis-auth-off <conn.log>` : assert capture_redis_auth=F.
 
-The script is strict about values present: a field present with the wrong value
-or a required field missing on an established session is a hard failure.
+Every required field is a hard failure. A missing log, missing row, missing
+required field, or wrong value exits non-zero with row diagnostics. There is no
+blocked-success path: a green CI run means the fields really exist in the logs.
 """
 
 from __future__ import annotations
@@ -129,436 +134,360 @@ def assert_vlan_mode(conn_path: str) -> int:
     return 0
 
 
-def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
-    """Verify Phase 4 protocol fields, one protocol at a time.
 
-    Order follows the task: Redis first (must be verified), then MySQL,
-    PostgreSQL, SMB2, TLS. If an analyzer does not accept the minimal fixture
-    and produces no log/row, that protocol is reported as BLOCKED
-    (未测/实现缺口) with evidence and the run continues; a protocol that does
-    produce a row is asserted exactly and mismatches fail hard. This is not a
-    silent skip: blocked protocols are printed with the missing log/row.
+def _print_rows(label: str, rows) -> None:
+    print(f"diagnostic {label} rows ({len(rows)}):", file=sys.stderr)
+    for idx, row in enumerate(rows):
+        print(f"  row {idx}: {row}", file=sys.stderr)
+
+
+def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
+    """Verify the deterministic Phase 4 DB/TLS protocol fields.
+
+    Every required field is a hard failure: a missing log, missing row, or
+    missing/wrong required field exits non-zero with row diagnostics. There is
+    no blocked-success path, so a green engine-ci run means the fields really
+    exist in the logs. SMB is verified from the upstream Zeek btest traces in
+    separate modes (--smb1/--smb2), not from this synthetic pcap.
     """
     records, error = load_records(conn_path)
     if error is not None:
         return error
 
     logs = Path(logs_dir)
-    blocked = []
 
-    # ---- Redis (must be verified) -------------------------------------------------
+    # ---- Redis ------------------------------------------------------------------
     redis_path = logs / "redis.log"
     if not redis_path.exists():
-        print("blocked: redis.log not created; Redis field coverage unverified "
-              "(未测/实现缺口)", file=sys.stderr)
-        return fail("phase4 Redis is required for this gate but redis.log is missing")
-    redis_records, error = load_records(str(redis_path), expect=True)
+        return fail(f"{redis_path}: redis.log not created; Redis P1 fields cannot be verified")
+    redis_records, error = load_records(str(redis_path))
     if error is not None:
         return error
-    redis_rows = [r for n, r in redis_records if n >= 1]
+    redis_rows = [r for n, r in redis_records]
     if not redis_rows:
-        print("blocked: redis.log has no session rows; Redis field coverage unverified "
-              "(未测/实现缺口)", file=sys.stderr)
-        return fail("phase4 Redis is required for this gate but redis.log has no rows")
+        return fail(f"{redis_path}: no session rows")
 
     def rows_for(name: str):
         return [r for r in redis_rows if str(r.get("cmd.name", "")).lower() == name]
 
     hello_rows = rows_for("hello")
-    auth_rows = rows_for("auth")
-    client_rows = rows_for("client")
     select_rows = rows_for("select")
     error_rows = [r for r in redis_rows if "error_code" in r]
 
     # SELECT db_index and Redis error_code are always observable on their rows.
     if not select_rows:
-        print("diagnostic redis rows:", file=sys.stderr)
-        for row in redis_rows:
-            print(f"  {row}", file=sys.stderr)
-        return fail("redis.log: no SELECT row")
+        _print_rows("redis.log", redis_rows)
+        return fail(f"{redis_path}: no SELECT row")
     if select_rows[0].get("db_index") != "0":
-        return fail(f"redis.log SELECT db_index expected '0', got {select_rows[0].get('db_index')!r}")
+        return fail(f"{redis_path}: SELECT db_index expected '0', "
+                    f"got {select_rows[0].get('db_index')!r}")
     if not error_rows:
-        print("diagnostic redis rows:", file=sys.stderr)
-        for row in redis_rows:
-            print(f"  {row}", file=sys.stderr)
-        return fail("redis.log: no Redis error row (error_code missing)")
+        _print_rows("redis.log", redis_rows)
+        return fail(f"{redis_path}: no Redis error row (error_code missing)")
     if error_rows[0].get("error_code") != "ERR":
-        return fail(f"redis.log error_code expected 'ERR' (first token), "
+        return fail(f"{redis_path}: error_code expected 'ERR' (first token), "
                     f"got {error_rows[0].get('error_code')!r}")
 
-    # HELLO carries AUTH + SETNAME; AUTH is otherwise not logged by stock Redis.
-    if hello_rows:
-        hello = hello_rows[0]
-        if hello.get("acl_user") != "raw":
-            return fail(f"redis.log HELLO acl_user expected 'raw', got {hello.get('acl_user')!r}")
-        if hello.get("auth_value") != "password":
-            return fail(f"redis.log HELLO auth_value expected 'password', got {hello.get('auth_value')!r}")
-        if hello.get("client_name") != "dbadmin":
-            return fail(f"redis.log HELLO client_name expected 'dbadmin', got {hello.get('client_name')!r}")
-        print(
-            f"redis OK: acl_user={hello.get('acl_user')!r} auth_value={hello.get('auth_value')!r} "
-            f"client_name={hello.get('client_name')!r} db_index={select_rows[0].get('db_index')!r} "
-            f"error_code={error_rows[0].get('error_code')!r}"
-        )
-    else:
-        # HELLO/AUTH are not logged by stock Redis. acl_user and client_name are
-        # still copied onto subsequent command rows; auth_value is only set on the
-        # HELLO/AUTH row, so it is not observable and is reported as blocked.
-        acl_rows = [r for r in redis_rows if r.get("acl_user") == "raw"]
-        name_rows = [r for r in redis_rows if r.get("client_name") == "dbadmin"]
-        if not acl_rows:
-            print("diagnostic redis rows:", file=sys.stderr)
-            for row in redis_rows:
-                print(f"  {row}", file=sys.stderr)
-            return fail("redis.log: no row carries acl_user='raw'")
-        if not name_rows:
-            print("diagnostic redis rows:", file=sys.stderr)
-            for row in redis_rows:
-                print(f"  {row}", file=sys.stderr)
-            return fail("redis.log: no row carries client_name='dbadmin'")
-        blocked_msg = ("redis.log: HELLO/AUTH is not logged by stock Redis, so auth_value is "
-                       "not observable (未测/实现缺口); acl_user/client_name/db_index/error_code "
-                       "were verified")
-        print(f"blocked: {blocked_msg}", file=sys.stderr)
-        print(
-            f"redis OK (partial): acl_user={acl_rows[0].get('acl_user')!r} "
-            f"client_name={name_rows[0].get('client_name')!r} "
-            f"db_index={select_rows[0].get('db_index')!r} "
-            f"error_code={error_rows[0].get('error_code')!r}; auth_value blocked"
-        )
+    # HELLO carries AUTH + SETNAME. auth_value is a required P1 field and is
+    # only observable on the HELLO row (stock Redis does not log a standalone
+    # AUTH), so a missing HELLO row is a hard failure, not a partial pass.
+    if not hello_rows:
+        _print_rows("redis.log", redis_rows)
+        return fail(f"{redis_path}: no HELLO row; auth_value/acl_user/client_name "
+                    f"cannot be verified")
+    hello = hello_rows[0]
+    if hello.get("acl_user") != "raw":
+        return fail(f"{redis_path}: HELLO acl_user expected 'raw', "
+                    f"got {hello.get('acl_user')!r}")
+    if hello.get("auth_value") != "password":
+        return fail(f"{redis_path}: HELLO auth_value expected 'password', "
+                    f"got {hello.get('auth_value')!r}")
+    if hello.get("client_name") != "dbadmin":
+        return fail(f"{redis_path}: HELLO client_name expected 'dbadmin', "
+                    f"got {hello.get('client_name')!r}")
+    print(
+        f"redis OK: acl_user={hello.get('acl_user')!r} auth_value={hello.get('auth_value')!r} "
+        f"client_name={hello.get('client_name')!r} db_index={select_rows[0].get('db_index')!r} "
+        f"error_code={error_rows[0].get('error_code')!r}"
+    )
 
-    # ---- MySQL (blocked if analyzer produced no row) ------------------------------
+    # ---- MySQL ------------------------------------------------------------------
     mysql_path = logs / "mysql.log"
     if not mysql_path.exists():
-        msg = "mysql.log not created; MySQL field coverage unverified (未测/实现缺口)"
-        print(f"blocked: {msg}", file=sys.stderr)
-        blocked.append("MySQL: " + msg)
-    else:
-        mysql_records, error = load_records(str(mysql_path), expect=True)
-        if error is not None:
-            return error
-        mysql_rows = [r for n, r in mysql_records if n >= 1]
-        if not mysql_rows:
-            msg = "mysql.log has no session rows; MySQL field coverage unverified (未测/实现缺口)"
-            print(f"blocked: {msg}", file=sys.stderr)
-            blocked.append("MySQL: " + msg)
-        else:
-            # The implementation copies user/database/tls/auth_success onto every
-            # command row; result_rows/result_bytes appear on the row whose command
-            # returned a result set, error_code on the error command row.
-            query_rows = [r for r in mysql_rows
-                          if str(r.get("cmd", "")).lower() in ("query", "select")]
-            result_rows_rows = [r for r in query_rows if "result_rows" in r]
-            error_rows = [r for r in mysql_rows if "error_code" in r]
-            if not query_rows:
-                print("diagnostic mysql rows:", file=sys.stderr)
-                for row in mysql_rows:
-                    print(f"  {row}", file=sys.stderr)
-                return fail("mysql.log: no query row")
-            if not result_rows_rows:
-                msg = ("mysql.log: no query row carries result_rows/result_bytes; MySQL "
-                       "result-set field coverage unverified (未测/实现缺口)")
-                print(f"blocked: {msg}", file=sys.stderr)
-                blocked.append("MySQL: " + msg)
-            if not error_rows:
-                print("diagnostic mysql rows:", file=sys.stderr)
-                for row in mysql_rows:
-                    print(f"  {row}", file=sys.stderr)
-                return fail("mysql.log: no error row (error_code missing)")
+        return fail(f"{mysql_path}: mysql.log not created; MySQL P1 fields cannot be verified")
+    mysql_records, error = load_records(str(mysql_path))
+    if error is not None:
+        return error
+    mysql_rows = [r for n, r in mysql_records]
+    if not mysql_rows:
+        return fail(f"{mysql_path}: no session rows")
+    # The implementation copies user/database/tls/auth_success onto every
+    # command row; result_rows/result_bytes appear on the row whose command
+    # returned a result set, error_code on the error command row.
+    query_rows = [r for r in mysql_rows
+                  if str(r.get("cmd", "")).lower() in ("query", "select")]
+    result_rows_rows = [r for r in query_rows if "result_rows" in r]
+    error_rows = [r for r in mysql_rows if "error_code" in r]
+    if not query_rows:
+        _print_rows("mysql.log", mysql_rows)
+        return fail(f"{mysql_path}: no query row")
+    if not result_rows_rows:
+        _print_rows("mysql.log", mysql_rows)
+        return fail(f"{mysql_path}: no query row carries result_rows/result_bytes; "
+                    f"MySQL result-set P1 fields cannot be verified")
+    if not error_rows:
+        _print_rows("mysql.log", mysql_rows)
+        return fail(f"{mysql_path}: no error row (error_code missing)")
 
-            row = query_rows[0]
-            if row.get("user") != "user":
-                return fail(f"mysql.log query user expected 'user', got {row.get('user')!r}")
-            if row.get("database") != "db":
-                return fail(f"mysql.log query database expected 'db', got {row.get('database')!r}")
-            if row.get("auth_success") is not True:
-                return fail(f"mysql.log query auth_success expected true, got {row.get('auth_success')!r}")
-            if row.get("tls") is not False:
-                return fail(f"mysql.log query tls expected false for non-TLS session, "
-                            f"got {row.get('tls')!r}")
-            if result_rows_rows:
-                if result_rows_rows[0].get("result_rows") != 1:
-                    return fail(f"mysql.log result_rows expected 1, "
-                                f"got {result_rows_rows[0].get('result_rows')!r}")
-                if result_rows_rows[0].get("result_bytes") != 1:
-                    return fail(f"mysql.log result_bytes expected 1, "
-                                f"got {result_rows_rows[0].get('result_bytes')!r}")
-            if error_rows[0].get("error_code") != 1064:
-                return fail(f"mysql.log error_code expected 1064, "
-                            f"got {error_rows[0].get('error_code')!r}")
-            rr = result_rows_rows[0].get("result_rows") if result_rows_rows else "blocked"
-            rb = result_rows_rows[0].get("result_bytes") if result_rows_rows else "blocked"
-            print(
-                f"mysql OK: user={row.get('user')!r} database={row.get('database')!r} "
-                f"auth_success={row.get('auth_success')!r} "
-                f"error_code={error_rows[0].get('error_code')!r} "
-                f"result_rows={rr!r} result_bytes={rb!r}"
-            )
+    row = query_rows[0]
+    if row.get("user") != "user":
+        return fail(f"{mysql_path}: query user expected 'user', got {row.get('user')!r}")
+    if row.get("database") != "db":
+        return fail(f"{mysql_path}: query database expected 'db', got {row.get('database')!r}")
+    if row.get("auth_success") is not True:
+        return fail(f"{mysql_path}: query auth_success expected true, "
+                    f"got {row.get('auth_success')!r}")
+    if row.get("tls") is not False:
+        return fail(f"{mysql_path}: query tls expected false for non-TLS session, "
+                    f"got {row.get('tls')!r}")
+    if result_rows_rows[0].get("result_rows") != 1:
+        return fail(f"{mysql_path}: result_rows expected 1, "
+                    f"got {result_rows_rows[0].get('result_rows')!r}")
+    if result_rows_rows[0].get("result_bytes") != 1:
+        return fail(f"{mysql_path}: result_bytes expected 1, "
+                    f"got {result_rows_rows[0].get('result_bytes')!r}")
+    if error_rows[0].get("error_code") != 1064:
+        return fail(f"{mysql_path}: error_code expected 1064, "
+                    f"got {error_rows[0].get('error_code')!r}")
+    print(
+        f"mysql OK: user={row.get('user')!r} database={row.get('database')!r} "
+        f"auth_success={row.get('auth_success')!r} "
+        f"error_code={error_rows[0].get('error_code')!r} "
+        f"result_rows={result_rows_rows[0].get('result_rows')!r} "
+        f"result_bytes={result_rows_rows[0].get('result_bytes')!r}"
+    )
 
-    # ---- PostgreSQL (blocked if analyzer produced no row) -------------------------
+    # ---- PostgreSQL -------------------------------------------------------------
     pg_path = logs / "postgresql.log"
     if not pg_path.exists():
-        msg = "postgresql.log not created; PostgreSQL field coverage unverified (未测/实现缺口)"
-        print(f"blocked: {msg}", file=sys.stderr)
-        blocked.append("PostgreSQL: " + msg)
-    else:
-        pg_records, error = load_records(str(pg_path), expect=True)
-        if error is not None:
-            return error
-        pg_rows = [r for n, r in pg_records if n >= 1]
-        if not pg_rows:
-            msg = "postgresql.log has no session rows; PostgreSQL field coverage unverified (未测/实现缺口)"
-            print(f"blocked: {msg}", file=sys.stderr)
-            blocked.append("PostgreSQL: " + msg)
-        else:
-            # Fields may be spread across rows: simple_query rows carry
-            # query_duration; auth/SSL rows carry auth_method/auth_success/tls;
-            # error rows carry error_code.
-            query_rows = [r for r in pg_rows if "query_duration" in r]
-            auth_rows = [r for r in pg_rows if "auth_method" in r]
-            ok_rows = [r for r in pg_rows if "auth_success" in r]
-            err_rows = [r for r in pg_rows if "error_code" in r]
-            tls_rows = [r for r in pg_rows if r.get("tls") is True]
-            if not query_rows:
-                print("diagnostic postgresql rows:", file=sys.stderr)
-                for row in pg_rows:
-                    print(f"  {row}", file=sys.stderr)
-                return fail("postgresql.log: no row with query_duration")
-            qrow = query_rows[0]
-            if qrow.get("user") != "user":
-                return fail(f"postgresql.log user expected 'user', got {qrow.get('user')!r}")
-            if qrow.get("database") != "db":
-                return fail(f"postgresql.log database expected 'db', got {qrow.get('database')!r}")
+        return fail(f"{pg_path}: postgresql.log not created; "
+                    f"PostgreSQL P1 fields cannot be verified")
+    pg_records, error = load_records(str(pg_path))
+    if error is not None:
+        return error
+    pg_rows = [r for n, r in pg_records]
+    if not pg_rows:
+        return fail(f"{pg_path}: no session rows")
+    # Fields may be spread across rows: simple_query rows carry query_duration;
+    # auth/SSL rows carry auth_method/auth_success/tls; error rows carry
+    # error_code.
+    query_rows = [r for r in pg_rows if "query_duration" in r]
+    auth_rows = [r for r in pg_rows if "auth_method" in r]
+    ok_rows = [r for r in pg_rows if "auth_success" in r]
+    err_rows = [r for r in pg_rows if "error_code" in r]
+    tls_rows = [r for r in pg_rows if r.get("tls") is True]
+    if not query_rows:
+        _print_rows("postgresql.log", pg_rows)
+        return fail(f"{pg_path}: no row with query_duration")
+    qrow = query_rows[0]
+    if qrow.get("user") != "user":
+        return fail(f"{pg_path}: user expected 'user', got {qrow.get('user')!r}")
+    if qrow.get("database") != "db":
+        return fail(f"{pg_path}: database expected 'db', got {qrow.get('database')!r}")
+    if not auth_rows:
+        _print_rows("postgresql.log", pg_rows)
+        return fail(f"{pg_path}: no row carries auth_method; "
+                    f"PostgreSQL auth_method cannot be verified")
+    if not str(auth_rows[0].get("auth_method") or ""):
+        return fail(f"{pg_path}: auth_method expected non-empty, "
+                    f"got {auth_rows[0].get('auth_method')!r}")
+    if not ok_rows:
+        _print_rows("postgresql.log", pg_rows)
+        return fail(f"{pg_path}: no row carries auth_success; "
+                    f"PostgreSQL auth_success cannot be verified")
+    if ok_rows[0].get("auth_success") is not True:
+        return fail(f"{pg_path}: auth_success expected true, "
+                    f"got {ok_rows[0].get('auth_success')!r}")
+    if not err_rows:
+        _print_rows("postgresql.log", pg_rows)
+        return fail(f"{pg_path}: no row carries error_code; "
+                    f"PostgreSQL SQLSTATE cannot be verified")
+    if err_rows[0].get("error_code") != "42601":
+        return fail(f"{pg_path}: error_code expected '42601', "
+                    f"got {err_rows[0].get('error_code')!r}")
+    if not tls_rows:
+        _print_rows("postgresql.log", pg_rows)
+        return fail(f"{pg_path}: no row with tls=true (SSLRequest); "
+                    f"PostgreSQL tls cannot be verified")
+    print(
+        f"postgresql OK: user={qrow.get('user')!r} database={qrow.get('database')!r} "
+        f"query_duration={qrow.get('query_duration')!r} "
+        f"auth_method={auth_rows[0].get('auth_method')!r} "
+        f"auth_success={ok_rows[0].get('auth_success')!r} "
+        f"error_code={err_rows[0].get('error_code')!r} "
+        f"tls={tls_rows[0].get('tls')!r}"
+    )
 
-            if not auth_rows:
-                msg = ("postgresql.log: no row carries auth_method (cleartext auth events not "
-                       "observable); PostgreSQL auth_method unverified (未测/实现缺口)")
-                print(f"blocked: {msg}", file=sys.stderr)
-                blocked.append("PostgreSQL: " + msg)
-            elif not str(auth_rows[0].get("auth_method", "")):
-                return fail(f"postgresql.log auth_method expected non-empty, "
-                            f"got {auth_rows[0].get('auth_method')!r}")
-            if not ok_rows:
-                msg = ("postgresql.log: no row carries auth_success; PostgreSQL auth_success "
-                       "unverified (未测/实现缺口)")
-                print(f"blocked: {msg}", file=sys.stderr)
-                blocked.append("PostgreSQL: " + msg)
-            elif ok_rows[0].get("auth_success") is not True:
-                return fail(f"postgresql.log auth_success expected true, "
-                            f"got {ok_rows[0].get('auth_success')!r}")
-            if not err_rows:
-                msg = ("postgresql.log: no row carries error_code; PostgreSQL SQLSTATE "
-                       "unverified (未测/实现缺口)")
-                print(f"blocked: {msg}", file=sys.stderr)
-                blocked.append("PostgreSQL: " + msg)
-            elif err_rows[0].get("error_code") != "42601":
-                return fail(f"postgresql.log error_code expected '42601', "
-                            f"got {err_rows[0].get('error_code')!r}")
-            if not tls_rows:
-                msg = ("postgresql.log: no row with tls=true (SSLRequest); PostgreSQL tls "
-                       "unverified (未测/实现缺口)")
-                print(f"blocked: {msg}", file=sys.stderr)
-                blocked.append("PostgreSQL: " + msg)
-            am = auth_rows[0].get("auth_method") if auth_rows else "blocked"
-            oks = ok_rows[0].get("auth_success") if ok_rows else "blocked"
-            err = err_rows[0].get("error_code") if err_rows else "blocked"
-            tls = tls_rows[0].get("tls") if tls_rows else "blocked"
-            print(
-                f"postgresql OK: user={qrow.get('user')!r} database={qrow.get('database')!r} "
-                f"query_duration={qrow.get('query_duration')!r} "
-                f"auth_method={am!r} auth_success={oks!r} "
-                f"error_code={err!r} tls={tls!r}"
-            )
-
-    # ---- SMB2 (blocked if analyzer produced no row) ------------------------------
-    smb_path = logs / "smb_cmd.log"
-    if not smb_path.exists():
-        msg = "smb_cmd.log not created; SMB field coverage unverified (未测/实现缺口)"
-        print(f"blocked: {msg}", file=sys.stderr)
-        blocked.append("SMB2: " + msg)
-    else:
-        smb_records, error = load_records(str(smb_path), expect=True)
-        if error is not None:
-            return error
-        smb_rows = [r for n, r in smb_records if n >= 1]
-        if not smb_rows:
-            msg = "smb_cmd.log has no session rows; SMB field coverage unverified (未测/实现缺口)"
-            print(f"blocked: {msg}", file=sys.stderr)
-            blocked.append("SMB2: " + msg)
-        else:
-            print(f"smb_cmd.log rows ({len(smb_rows)}):", file=sys.stderr)
-            for row in smb_rows:
-                print(f"  {row}", file=sys.stderr)
-            smb2_rows = [r for r in smb_rows if r.get("id.orig_p") == 40502]
-            if not smb2_rows:
-                msg = "smb_cmd.log has no SMB2 rows (id.orig_p=40502)"
-                print(f"blocked: {msg}", file=sys.stderr)
-                blocked.append("SMB2: " + msg)
-            else:
-                base = smb2_rows[0]
-                for field in ("command", "status", "rtt"):
-                    if field not in base:
-                        return fail(f"smb_cmd.log SMB2 row missing field {field!r}; got {base}")
-                if not str(base.get("status", "")):
-                    return fail(f"smb_cmd.log SMB2 status expected non-empty, "
-                                f"got {base.get('status')!r}")
-                tree_rows = [r for r in smb2_rows if "tree" in r]
-                service_rows = [r for r in smb2_rows if "tree_service" in r]
-                user_rows = [r for r in smb2_rows if str(r.get("username", ""))]
-                if not tree_rows:
-                    return fail("smb_cmd.log SMB2: no row carries tree")
-                expected_tree = "\\\\192.0.2.20\\share"
-                if tree_rows[0].get("tree") != expected_tree:
-                    return fail(f"smb_cmd.log SMB2 tree expected {expected_tree!r}, "
-                                f"got {tree_rows[0].get('tree')!r}")
-                if not service_rows:
-                    msg = ("smb_cmd.log SMB2: no row carries tree_service; SMB2 tree_service "
-                           "unverified (未测/实现缺口)")
-                    print(f"blocked: {msg}", file=sys.stderr)
-                    blocked.append("SMB2: " + msg)
-                elif service_rows[0].get("tree_service") != "DISK":
-                    return fail(f"smb_cmd.log SMB2 tree_service expected 'DISK', "
-                                f"got {service_rows[0].get('tree_service')!r}")
-                if not user_rows:
-                    msg = ("smb_cmd.log SMB2: no row carries username; SMB2 username "
-                           "unverified (未测/实现缺口)")
-                    print(f"blocked: {msg}", file=sys.stderr)
-                    blocked.append("SMB2: " + msg)
-                elif user_rows[0].get("username") != "user":
-                    return fail(f"smb_cmd.log SMB2 username expected 'user', "
-                                f"got {user_rows[0].get('username')!r}")
-                service_v = service_rows[0].get("tree_service") if service_rows else "blocked"
-                user_v = user_rows[0].get("username") if user_rows else "blocked"
-                print(
-                    f"smb2 OK: commands={[r.get('command') for r in smb2_rows]!r} "
-                    f"status={base.get('status')!r} rtt={base.get('rtt')!r} "
-                    f"tree={tree_rows[0].get('tree')!r} "
-                    f"tree_service={service_v!r} username={user_v!r}; "
-                    f"sub_command=not applicable to SMB2"
-                )
-
-            # ---- SMB1 (SMB1-only sub_command; stock tree/tree_service) ---------
-            smb1_rows = [r for r in smb_rows if r.get("id.orig_p") == 40503]
-            if not smb1_rows:
-                msg = ("smb_cmd.log has no SMB1 rows (id.orig_p=40503); SMB1 fixture did not "
-                       "produce a valid session (未测/实现缺口)")
-                print(f"blocked: {msg}", file=sys.stderr)
-                blocked.append("SMB1: " + msg)
-            else:
-                sbase = smb1_rows[0]
-                for field in ("command", "status", "rtt"):
-                    if field not in sbase:
-                        return fail(f"smb_cmd.log SMB1 row missing field {field!r}; got {sbase}")
-                sub_rows = [r for r in smb1_rows if "sub_command" in r]
-                tree_rows = [r for r in smb1_rows if "tree" in r]
-                service_rows = [r for r in smb1_rows if "tree_service" in r]
-                user_rows = [r for r in smb1_rows if str(r.get("username", ""))]
-                if not sub_rows:
-                    msg = ("smb_cmd.log SMB1: no row carries sub_command; SMB1 sub_command "
-                           "unverified (未测/实现缺口)")
-                    print(f"blocked: {msg}", file=sys.stderr)
-                    blocked.append("SMB1: " + msg)
-                elif not str(sub_rows[0].get("sub_command", "")):
-                    return fail(f"smb_cmd.log SMB1 sub_command expected non-empty, "
-                                f"got {sub_rows[0].get('sub_command')!r}")
-                if not tree_rows:
-                    msg = ("smb_cmd.log SMB1: no row carries tree; SMB1 tree unverified "
-                           "(未测/实现缺口)")
-                    print(f"blocked: {msg}", file=sys.stderr)
-                    blocked.append("SMB1: " + msg)
-                elif "share" not in str(tree_rows[0].get("tree", "")):
-                    return fail(f"smb_cmd.log SMB1 tree expected to contain 'share', "
-                                f"got {tree_rows[0].get('tree')!r}")
-                if not service_rows:
-                    msg = ("smb_cmd.log SMB1: no row carries tree_service; SMB1 tree_service "
-                           "unverified (未测/实现缺口)")
-                    print(f"blocked: {msg}", file=sys.stderr)
-                    blocked.append("SMB1: " + msg)
-                elif not str(service_rows[0].get("tree_service", "")):
-                    return fail(f"smb_cmd.log SMB1 tree_service expected non-empty, "
-                                f"got {service_rows[0].get('tree_service')!r}")
-                if not user_rows:
-                    msg = ("smb_cmd.log SMB1: no row carries username; SMB1 username "
-                           "unverified (未测/实现缺口)")
-                    print(f"blocked: {msg}", file=sys.stderr)
-                    blocked.append("SMB1: " + msg)
-                sub_v = sub_rows[0].get("sub_command") if sub_rows else "blocked"
-                tree_v = tree_rows[0].get("tree") if tree_rows else "blocked"
-                service_v = service_rows[0].get("tree_service") if service_rows else "blocked"
-                user_v = user_rows[0].get("username") if user_rows else "blocked"
-                print(
-                    f"smb1 OK: commands={[r.get('command') for r in smb1_rows]!r} "
-                    f"sub_command={sub_v!r} status={sbase.get('status')!r} "
-                    f"rtt={sbase.get('rtt')!r} tree={tree_v!r} "
-                    f"tree_service={service_v!r} username={user_v!r}"
-                )
-
-    # ---- TLS (blocked if ssl.log missing; cert chain may be blocked) -------------
+    # ---- TLS certificate chain --------------------------------------------------
     ssl_path = logs / "ssl.log"
     if not ssl_path.exists():
-        msg = "ssl.log not created; TLS coverage unverified (未测/实现缺口)"
-        print(f"blocked: {msg}", file=sys.stderr)
-        blocked.append("TLS: " + msg)
-    else:
-        ssl_records, error = load_records(str(ssl_path), expect=True)
-        if error is not None:
-            return error
-        ssl_rows = [r for n, r in ssl_records if n >= 1]
-        if not ssl_rows:
-            msg = "ssl.log has no rows; TLS coverage unverified (未测/实现缺口)"
-            print(f"blocked: {msg}", file=sys.stderr)
-            blocked.append("TLS: " + msg)
-        else:
-            print(f"ssl.log rows ({len(ssl_rows)}):", file=sys.stderr)
-            for row in ssl_rows:
-                print(f"  {row}", file=sys.stderr)
-            tls_rows = [r for r in ssl_rows if r.get("id.orig_p") == 40700]
-            if not tls_rows:
-                tls_rows = [r for r in ssl_rows if r.get("server_name") == "example.test"]
-            if not tls_rows:
-                return fail("ssl.log: no row for the TLS test connection (id.orig_p=40700)")
-            tls = tls_rows[0]
-            if tls.get("server_name") != "example.test":
-                return fail(f"ssl.log server_name expected 'example.test', "
-                            f"got {tls.get('server_name')!r}")
-            if "validation_status" not in tls:
-                msg = ("ssl.log row does not carry validation_status; TLS validation "
-                       "unverified (未测/实现缺口)")
-                print(f"blocked: {msg}", file=sys.stderr)
-                blocked.append("TLS: " + msg)
-            elif not str(tls.get("validation_status", "")):
-                return fail(f"ssl.log validation_status expected non-empty, "
-                            f"got {tls.get('validation_status')!r}")
-            for field in ("cert_chain_fps", "cert_chain_fuids"):
-                if field not in tls:
-                    msg = (f"ssl.log row does not carry {field}; TLS certificate-chain "
-                           f"field unverified (未测/实现缺口)")
-                    print(f"blocked: {msg}", file=sys.stderr)
-                    blocked.append("TLS: " + msg)
-                elif not tls.get(field):
-                    return fail(f"ssl.log {field} expected non-empty, got {tls.get(field)!r}")
-            # No client certificate was sent, so the client chain must be absent.
-            if "client_cert_chain_fuids" in tls:
-                return fail("ssl.log client_cert_chain_fuids must be absent for a "
-                            "server-only certificate chain")
-            if "cert_chain_fps" in tls or "cert_chain_fuids" in tls:
-                print(
-                    f"tls OK: server_name={tls.get('server_name')!r} "
-                    f"validation_status={tls.get('validation_status', 'blocked')!r} "
-                    f"cert_chain_fps={tls.get('cert_chain_fps', 'blocked')!r} "
-                    f"cert_chain_fuids={tls.get('cert_chain_fuids', 'blocked')!r} "
-                    f"client_cert_chain_fuids=absent"
-                )
+        return fail(f"{ssl_path}: ssl.log not created; TLS P1 fields cannot be verified")
+    ssl_records, error = load_records(str(ssl_path))
+    if error is not None:
+        return error
+    ssl_rows = [r for n, r in ssl_records]
+    if not ssl_rows:
+        return fail(f"{ssl_path}: no rows")
+    tls_rows = [r for r in ssl_rows if r.get("id.orig_p") == 40700]
+    if not tls_rows:
+        tls_rows = [r for r in ssl_rows if r.get("server_name") == "example.test"]
+    if not tls_rows:
+        _print_rows("ssl.log", ssl_rows)
+        return fail(f"{ssl_path}: no row for the TLS test connection (id.orig_p=40700)")
+    tls = tls_rows[0]
+    if tls.get("server_name") != "example.test":
+        return fail(f"{ssl_path}: server_name expected 'example.test', "
+                    f"got {tls.get('server_name')!r}")
+    if "validation_status" not in tls:
+        return fail(f"{ssl_path}: row does not carry validation_status: {tls}")
+    if not str(tls.get("validation_status") or ""):
+        return fail(f"{ssl_path}: validation_status expected non-empty, "
+                    f"got {tls.get('validation_status')!r}")
+    for field in ("cert_chain_fps", "cert_chain_fuids"):
+        if field not in tls:
+            return fail(f"{ssl_path}: row does not carry {field}: {tls}")
+        if not tls.get(field):
+            return fail(f"{ssl_path}: {field} expected non-empty, got {tls.get(field)!r}")
+    # No client certificate was sent, so the client chain must be absent.
+    if "client_cert_chain_fuids" in tls:
+        return fail(f"{ssl_path}: client_cert_chain_fuids must be absent for a "
+                    f"server-only certificate chain, got {tls.get('client_cert_chain_fuids')!r}")
+    print(
+        f"tls OK: server_name={tls.get('server_name')!r} "
+        f"validation_status={tls.get('validation_status')!r} "
+        f"cert_chain_fps={tls.get('cert_chain_fps')!r} "
+        f"cert_chain_fuids={tls.get('cert_chain_fuids')!r} "
+        f"client_cert_chain_fuids=absent"
+    )
 
-    if blocked:
-        print("phase4 protocol gaps: some protocols BLOCKED (未测/实现缺口):", file=sys.stderr)
-        for item in blocked:
-            print(f"  - {item}", file=sys.stderr)
-        print("phase4 protocol gaps OK for verified protocols (Redis required; other blocked "
-              "protocols are reported, not silently skipped)")
-    else:
-        print("phase4 protocol gaps OK")
+    print("phase4 protocol gaps OK")
+    return 0
+
+
+def assert_smb_mode(logs_dir: str, version_prefix: str) -> int:
+    """Verify SMB fields on the upstream Zeek btest SMB1/SMB2 traces.
+
+    ``version_prefix`` is "SMB1" or "SMB2"; rows are filtered by the smb_cmd.log
+    ``version`` field. Every required field is a hard failure: a missing log,
+    missing row, missing base field, or missing protocol field exits non-zero
+    with the offending row/value in the message.
+    """
+    label = "SMB1" if version_prefix == "SMB1" else "SMB2"
+    smb_path = Path(logs_dir) / "smb_cmd.log"
+    if not smb_path.exists():
+        listing = sorted(p.name for p in Path(logs_dir).iterdir()) \
+            if Path(logs_dir).is_dir() else []
+        print(f"diagnostic: {logs_dir} contents: {listing}", file=sys.stderr)
+        return fail(f"{smb_path}: smb_cmd.log not created; "
+                    f"{label} P1 fields cannot be verified")
+
+    records, error = load_records(str(smb_path))
+    if error is not None:
+        return error
+    rows = [r for n, r in records]
+    filtered = [r for r in rows
+                if str(r.get("version", "")).upper().startswith(version_prefix)]
+    if not filtered:
+        versions = sorted({str(r.get("version")) for r in rows})
+        _print_rows(f"{label} smb_cmd.log (all rows)", rows)
+        return fail(f"{smb_path}: no {label} rows (version starts with "
+                    f"{version_prefix!r}); versions found: {versions}")
+
+    _print_rows(f"{label} smb_cmd.log", filtered)
+
+    required_fields = ("command", "status", "rtt", "version")
+    for idx, row in enumerate(filtered):
+        for field in required_fields:
+            if field not in row:
+                return fail(f"{smb_path}: {label} row {idx} missing required field "
+                            f"{field!r}: {row}")
+        if not str(row.get("command") or ""):
+            return fail(f"{smb_path}: {label} row {idx} command is empty: {row}")
+        if not str(row.get("version") or ""):
+            return fail(f"{smb_path}: {label} row {idx} version is empty: {row}")
+
+    if version_prefix == "SMB2":
+        # The trace connects both \\127.0.0.1\IPC$ (PIPE) and
+        # \\127.0.0.1\public (DISK). The TREE_CONNECT response row is written
+        # before the response body is parsed, so it may lack tree_service; the
+        # later CREATE/WRITE/READ/CLOSE rows must carry it.
+        trees = sorted({str(r.get("tree") or "") for r in filtered
+                        if str(r.get("tree") or "")})
+        public_rows = [r for r in filtered if "public" in str(r.get("tree") or "")]
+        if not public_rows:
+            return fail(f"{smb_path}: no SMB2 row has tree containing 'public'; "
+                        f"trees found: {trees}")
+        expected_tree = "\\\\127.0.0.1\\public"
+        exact_rows = [r for r in public_rows if r.get("tree") == expected_tree]
+        if not exact_rows:
+            return fail(f"{smb_path}: no SMB2 row has tree == {expected_tree!r}; "
+                        f"trees found: {trees}")
+        disk_rows = [r for r in filtered
+                     if "public" in str(r.get("tree") or "")
+                     and r.get("tree_service") == "DISK"]
+        if not disk_rows:
+            pairs = sorted({(str(r.get("tree")), str(r.get("tree_service")))
+                            for r in filtered})
+            return fail(f"{smb_path}: no SMB2 row has tree containing 'public' with "
+                        f"tree_service == 'DISK'; (tree, tree_service) pairs: {pairs}")
+        user_rows = [r for r in filtered if r.get("username") == "zeek"]
+        if not user_rows:
+            usernames = sorted({str(r.get("username")) for r in filtered})
+            return fail(f"{smb_path}: no SMB2 row has username == 'zeek'; "
+                        f"usernames found: {usernames}")
+        print(
+            f"smb2 OK: commands={[r.get('command') for r in filtered]!r} "
+            f"status={filtered[0].get('status')!r} rtt={filtered[0].get('rtt')!r} "
+            f"tree={exact_rows[0].get('tree')!r} "
+            f"tree_service={disk_rows[0].get('tree_service')!r} "
+            f"username={user_rows[0].get('username')!r}; "
+            f"sub_command=not applicable to SMB2"
+        )
+        return 0
+
+    # SMB1: the trace authenticates NTLMSSP Type1/Type2/Type3 (user "test") and
+    # connects \\192.168.56.101\IPC$ / \\192.168.56.101\MY PICTURES. NEGOTIATE,
+    # SESSION_SETUP_ANDX and TREE_CONNECT_ANDX are in the stock
+    # deferred_logging_cmds set, so there may be no SESSION_SETUP row; username
+    # is asserted on any later command row, not on SESSION_SETUP.
+    sub_rows = [r for r in filtered if str(r.get("sub_command") or "")]
+    if not sub_rows:
+        return fail(f"{smb_path}: no SMB1 row carries a non-empty sub_command; "
+                    f"commands found: {[r.get('command') for r in filtered]!r}")
+    tree_rows = [r for r in filtered
+                 if "192.168.56.101" in str(r.get("tree") or "")]
+    if not tree_rows:
+        return fail(f"{smb_path}: no SMB1 row has tree containing "
+                    f"'192.168.56.101'; trees found: "
+                    f"{sorted({str(r.get('tree')) for r in filtered})}")
+    service_rows = [r for r in filtered if str(r.get("tree_service") or "")]
+    if not service_rows:
+        return fail(f"{smb_path}: no SMB1 row carries a non-empty tree_service; "
+                    f"services found: "
+                    f"{sorted({str(r.get('tree_service')) for r in filtered})}")
+    user_rows = [r for r in filtered if r.get("username") == "test"]
+    if not user_rows:
+        return fail(f"{smb_path}: no SMB1 row has username == 'test'; "
+                    f"usernames found: "
+                    f"{sorted({str(r.get('username')) for r in filtered})}")
+    print(
+        f"smb1 OK: commands={[r.get('command') for r in filtered]!r} "
+        f"sub_command={sub_rows[0].get('sub_command')!r} "
+        f"status={filtered[0].get('status')!r} rtt={filtered[0].get('rtt')!r} "
+        f"tree={tree_rows[0].get('tree')!r} "
+        f"tree_service={service_rows[0].get('tree_service')!r} "
+        f"username={user_rows[0].get('username')!r}"
+    )
     return 0
 
 
@@ -567,6 +496,7 @@ def main(argv: list[str]) -> int:
     args = argv[1:]
     if len(args) < 2:
         print(f"usage: {argv[0]} --vlan <conn.log> | --engine <conn.log> <logs_dir> "
+              f"| --smb1 <logs_dir> | --smb2 <logs_dir> "
               f"| --redis-auth-off <conn.log>",
               file=sys.stderr)
         return 2
@@ -576,6 +506,10 @@ def main(argv: list[str]) -> int:
         return assert_vlan_mode(rest[0])
     if mode == "--engine" and len(rest) == 2:
         return assert_engine_mode(rest[0], rest[1])
+    if mode == "--smb1" and len(rest) == 1:
+        return assert_smb_mode(rest[0], "SMB1")
+    if mode == "--smb2" and len(rest) == 1:
+        return assert_smb_mode(rest[0], "SMB2")
     if mode == "--redis-auth-off" and len(rest) == 1:
         return assert_redis_auth_off(rest[0])
     print(f"unknown mode {mode!r}", file=sys.stderr)
@@ -620,28 +554,12 @@ def assert_redis_auth_off(conn_path: str) -> int:
                     f"got {error_rows[0].get('error_code')!r}")
 
     if not hello_rows:
-        # HELLO/AUTH are not logged; acl_user/client_name are copied onto later
-        # command rows. auth_value is only set on the HELLO/AUTH row, so the
-        # capture_redis_auth=F gating assertion cannot be observed from logs.
-        acl_rows = [r for r in redis_rows if r.get("acl_user") == "raw"]
-        name_rows = [r for r in redis_rows if r.get("client_name") == "dbadmin"]
-        if not acl_rows:
-            return fail("redis.log (capture_redis_auth=F): no row carries acl_user='raw'")
-        if not name_rows:
-            return fail("redis.log (capture_redis_auth=F): no row carries client_name='dbadmin'")
-        if any("auth_value" in r for r in redis_rows):
-            return fail("redis.log capture_redis_auth=F: auth_value must be absent on every row")
-        print("blocked: redis.log capture_redis_auth=F has no HELLO row; auth_value gating "
-              "not observable (未测/实现缺口); acl_user/client_name/db_index/error_code verified",
-              file=sys.stderr)
-        print(
-            f"redis capture_redis_auth=F OK (partial): "
-            f"acl_user={acl_rows[0].get('acl_user')!r} "
-            f"client_name={name_rows[0].get('client_name')!r} "
-            f"db_index={select_rows[0].get('db_index')!r} "
-            f"error_code={error_rows[0].get('error_code')!r}; auth_value gating blocked"
-        )
-        return 0
+        # auth_value is emitted on the HELLO/AUTH row. Without that row the
+        # capture_redis_auth=F gating cannot be observed, so this is a hard
+        # failure, not a partial pass.
+        _print_rows("redis.log (capture_redis_auth=F)", redis_rows)
+        return fail("redis.log (capture_redis_auth=F): no HELLO row; "
+                    "acl_user/client_name/auth_value cannot be verified")
 
     hello = hello_rows[0]
     if hello.get("acl_user") != "raw":
