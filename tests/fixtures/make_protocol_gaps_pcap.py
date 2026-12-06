@@ -538,6 +538,107 @@ def smb2_close_response(message_id: int = 6, session_id: int = 1,
 
 
 # ---------------------------------------------------------------------------
+# SMB1 over Direct TCP: SMB1 header (32 bytes, no SMB2 header). Used to cover
+# SMB1-only fields such as sub_command (TRANS2 subcommands) and stock
+# tree/tree_service handling.
+# ---------------------------------------------------------------------------
+
+def smb1_header(command: int, status: int = 0, flags: int = 0x18,
+                flags2: int = 0xC807, tid: int = 0, pid: int = 1,
+                uid: int = 0, mid: int = 0) -> bytes:
+    return (b"\xffSMB" + bytes([command]) + struct.pack("<I", status)
+            + bytes([flags]) + struct.pack("<H", flags2)
+            + struct.pack("<H", 0) + b"\x00" * 8 + struct.pack("<H", 0)
+            + struct.pack("<H", tid) + struct.pack("<H", pid)
+            + struct.pack("<H", uid) + struct.pack("<H", mid))
+
+
+def smb1_negotiate_request(mid: int = 0) -> bytes:
+    dialects = b"\x02NT LM 0.12\x00"
+    return (smb1_header(0x72, mid=mid) + b"\x00"
+            + struct.pack("<H", len(dialects)) + dialects)
+
+
+def smb1_negotiate_response(mid: int = 0) -> bytes:
+    params = (struct.pack("<H", 0) + bytes([3]) + struct.pack("<H", 1)
+              + struct.pack("<H", 1) + struct.pack("<I", 0xFFFF)
+              + struct.pack("<I", 0xFFFF) + struct.pack("<I", 0)
+              + struct.pack("<I", 0) + struct.pack("<Q", 0)
+              + struct.pack("<H", 0) + bytes([8]))
+    return (smb1_header(0x72, flags=0x98, mid=mid)
+            + bytes([17]) + params + struct.pack("<H", 8) + b"12345678")
+
+
+def smb1_session_setup_request(mid: int = 1, security: bytes = b"") -> bytes:
+    params = (bytes([0xFF]) + bytes([0]) + struct.pack("<H", 0)
+              + struct.pack("<H", 0xFFFF) + struct.pack("<H", 1)
+              + struct.pack("<H", 0) + struct.pack("<I", 0)
+              + struct.pack("<H", len(security)) + struct.pack("<I", 0)
+              + struct.pack("<I", 0))
+    return (smb1_header(0x73, mid=mid) + bytes([12]) + params
+            + struct.pack("<H", len(security)) + security)
+
+
+def smb1_session_setup_response(mid: int = 1, uid: int = 1,
+                                security: bytes = b"") -> bytes:
+    params = (bytes([0xFF]) + bytes([0]) + struct.pack("<H", 0)
+              + struct.pack("<H", 0) + struct.pack("<H", len(security)))
+    return (smb1_header(0x73, flags=0x98, uid=uid, mid=mid)
+            + bytes([4]) + params + struct.pack("<H", len(security)) + security)
+
+
+def smb1_tree_connect_request(mid: int = 2, uid: int = 1,
+                              path: str = "\\\\192.0.2.20\\share") -> bytes:
+    params = (bytes([0xFF]) + bytes([0]) + struct.pack("<H", 0)
+              + struct.pack("<H", 0) + struct.pack("<H", 1))
+    data = b"\x00" + path.encode() + b"\x00"
+    return (smb1_header(0x75, uid=uid, mid=mid) + bytes([4]) + params
+            + struct.pack("<H", len(data)) + data)
+
+
+def smb1_tree_connect_response(mid: int = 2, uid: int = 1,
+                               tid: int = 1) -> bytes:
+    params = (bytes([0xFF]) + bytes([0]) + struct.pack("<H", 0)
+              + struct.pack("<H", 0))
+    data = b"A:\x00"
+    return (smb1_header(0x75, flags=0x98, tid=tid, uid=uid, mid=mid)
+            + bytes([3]) + params + struct.pack("<H", len(data)) + data)
+
+
+def smb1_trans2_request(mid: int = 3, tid: int = 1, uid: int = 1,
+                        subcommand: int = 0x0005) -> bytes:
+    params = (struct.pack("<H", 0) + struct.pack("<H", 0)
+              + struct.pack("<H", 0) + struct.pack("<H", 0)
+              + bytes([0]) + bytes([0]) + struct.pack("<H", 0)
+              + struct.pack("<I", 0) + struct.pack("<H", 0)
+              + struct.pack("<H", 0) + struct.pack("<H", 0)
+              + struct.pack("<H", 0) + struct.pack("<H", 0)
+              + bytes([0]) + bytes([0]) + struct.pack("<H", subcommand))
+    return (smb1_header(0x32, tid=tid, uid=uid, mid=mid) + bytes([15])
+            + params + struct.pack("<H", 0))
+
+
+def smb1_trans2_response(mid: int = 3, tid: int = 1, uid: int = 1) -> bytes:
+    params = struct.pack("<H", 0) * 9 + bytes([0]) + bytes([0])
+    return (smb1_header(0x32, flags=0x98, tid=tid, uid=uid, mid=mid)
+            + bytes([10]) + params + struct.pack("<H", 0))
+
+
+def smb1_frames() -> list[bytes]:
+    exchanges = [
+        (True, FLAG_PSH | FLAG_ACK, smb1_negotiate_request(0)),
+        (False, FLAG_PSH | FLAG_ACK, smb1_negotiate_response(0)),
+        (True, FLAG_PSH | FLAG_ACK, smb1_session_setup_request(1)),
+        (False, FLAG_PSH | FLAG_ACK, smb1_session_setup_response(1, uid=1)),
+        (True, FLAG_PSH | FLAG_ACK, smb1_tree_connect_request(2, uid=1)),
+        (False, FLAG_PSH | FLAG_ACK, smb1_tree_connect_response(2, uid=1, tid=1)),
+        (True, FLAG_PSH | FLAG_ACK, smb1_trans2_request(3, tid=1, uid=1, subcommand=0x0005)),
+        (False, FLAG_PSH | FLAG_ACK, smb1_trans2_response(3, tid=1, uid=1)),
+    ]
+    return session_frames(40503, 1000, 5000, exchanges, server_port=445)
+
+
+# ---------------------------------------------------------------------------
 # MySQL: packets use a 3-byte little-endian payload length + 1-byte sequence
 # number. The server sends HandshakeV10 first, the client answers with
 # HandshakeResponse41, then commands run with sequence 0/1.
@@ -722,6 +823,7 @@ def generate_all(out_dir: str) -> dict[str, int]:
         + postgresql_frames()
         + mysql_frames()
         + smb2_logon_frames()
+        + smb1_frames()
         + tls_frames(self_signed_der())
     )
     stats = {}
