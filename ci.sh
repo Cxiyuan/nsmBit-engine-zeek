@@ -641,8 +641,6 @@ phase4_out="$REPO_ROOT/tests/out-phase4"
 python3 tests/fixtures/make_protocol_gaps_pcap.py "$REPO_ROOT/tests/out-phase4"
 cp "$REPO_ROOT/tests/out-phase4/protocol-gaps.pcap" "$REPO_ROOT/tests/fixtures/protocol-gaps.pcap"
 rm -rf "$phase4_out"
-mkdir -p "$phase4_out"
-phase4_out="$phase4_out"
 if docker run --rm \
     -v "$REPO_ROOT/tests/fixtures:/fixtures:ro" \
     -v "$phase4_out:/usr/local/zeek/logs" \

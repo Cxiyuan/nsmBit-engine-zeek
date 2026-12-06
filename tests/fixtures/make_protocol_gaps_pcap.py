@@ -387,7 +387,7 @@ def generate_all(out_dir: str) -> dict[str, int]:
         + smb2_logon_frames()
     )
     stats = {}
-    stats["gaps"] = build_pcap(f"{out_dir}/gaps.pcap", gaps_frames)
+    stats["gaps"] = build_pcap(f"{out_dir}/protocol-gaps.pcap", gaps_frames)
     return stats
 
 
