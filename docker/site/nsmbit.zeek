@@ -12,6 +12,14 @@
 # Ensure the WebSocket analyzer (and the websocket_frame event used for
 # ws_frame_count) is active even if the stock init-default set changes.
 @load base/protocols/websocket
+# P1 stock protocol coverage: SMB command log, conn VLAN fields, and explicit
+# base analyzers for MySQL/PostgreSQL/Redis/SSL record types and events.
+@load base/protocols/mysql
+@load base/protocols/postgresql
+@load base/protocols/redis
+@load base/protocols/ssl
+@load policy/protocols/smb/log-cmds.zeek
+@load policy/protocols/conn/vlan-logging.zeek
 # File analysis framework: Files::Info and Files::add_analyzer. The entropy
 # analyzer itself is a built-in file analyzer (Files::ANALYZER_ENTROPY), no
 # entropy policy needs to be loaded.
@@ -1064,3 +1072,420 @@ event connection_state_remove(c: connection) &priority=0
 # deferred pending legal review and is not implemented here. conn_weird only
 # covers active connections; expired_conn_weird fires after conn.log is written
 # and is therefore not included in weird_names.
+
+# ---------------------------------------------------------------------------
+# Protocol field gaps (P1 stock protocols).
+#
+# Additive enrichment of stock Zeek 9.0.1 protocol logs only. No P2/P3
+# protocols, no plugins, and no pcap-only fields. Every added field is
+# &log &optional: it is omitted when the underlying event/value is unavailable
+# rather than filled with a fabricated default.
+#
+# Privacy: raw values are retained by user decision. No masking or hashing.
+# MySQL arguments/queries, PostgreSQL user/database/query text, and Redis AUTH
+# passwords are conditionally P0; production access to these logs must be
+# restricted. capture_redis_auth only gates the Redis AUTH password field
+# (default T = raw, per user approval).
+const capture_redis_auth: bool = T &redef;
+
+# SMB command log and conn VLAN fields come from the stock policies loaded at
+# the top: policy/protocols/smb/log-cmds.zeek (smb_cmd.log with SMB::CmdInfo)
+# and policy/protocols/conn/vlan-logging.zeek (Conn::Info vlan/inner_vlan).
+# No custom fields are invented for those.
+
+# --- MySQL ------------------------------------------------------------------
+type NsmbitMySQLSession: record {
+    user: string &optional;
+    database: string &optional;
+    tls: bool &default=F;
+    auth_success: bool &optional;
+};
+
+redef record connection += {
+    nsmbit_mysql_session: NsmbitMySQLSession &optional;
+};
+
+redef record MySQL::Info += {
+    # Session-level values copied onto each command row.
+    user: string &log &optional;
+    database: string &log &optional;
+    tls: bool &log &optional;
+    # Login result, when OK/error/EOF for the login command is observable.
+    auth_success: bool &log &optional;
+    # Error code for this command, when the server returned an error.
+    error_code: count &log &optional;
+    # Result-set row count and sum of row field bytes, only when rows are seen.
+    result_rows: count &log &optional;
+    result_bytes: count &log &optional;
+};
+
+function get_mysql_session(c: connection): NsmbitMySQLSession
+    {
+    if ( ! c?$nsmbit_mysql_session )
+        c$nsmbit_mysql_session = NsmbitMySQLSession();
+    return c$nsmbit_mysql_session;
+    }
+
+event mysql_handshake(c: connection, username: string) &priority=-5
+    {
+    local session = get_mysql_session(c);
+    session$user = username;
+    if ( c?$mysql )
+        {
+        c$mysql$user = username;
+        c$mysql$tls = session$tls;
+        if ( session?$auth_success )
+            c$mysql$auth_success = session$auth_success;
+        }
+    }
+
+event mysql_change_user(c: connection, username: string) &priority=-5
+    {
+    local session = get_mysql_session(c);
+    session$user = username;
+    if ( c?$mysql )
+        c$mysql$user = username;
+    }
+
+event mysql_ssl_request(c: connection) &priority=0
+    {
+    local session = get_mysql_session(c);
+    session$tls = T;
+    if ( c?$mysql )
+        c$mysql$tls = T;
+    }
+
+event mysql_command_request(c: connection, command: count, arg: string) &priority=0
+    {
+    if ( ! c?$mysql )
+        return;
+
+    local session = get_mysql_session(c);
+    if ( session?$user )
+        c$mysql$user = session$user;
+    if ( session?$database )
+        c$mysql$database = session$database;
+    c$mysql$tls = session$tls;
+    if ( session?$auth_success )
+        c$mysql$auth_success = session$auth_success;
+
+    # COM_INIT_DB (2): argument is the database name. The stock script strips
+    # a trailing NUL; do the same for the session copy.
+    if ( command == 2 )
+        {
+        local database = sub(arg, /\0$/, "");
+        c$mysql$database = database;
+        session$database = database;
+        }
+    }
+
+event mysql_ok(c: connection, affected_rows: count) &priority=0
+    {
+    if ( ! c?$mysql || ! c$mysql?$cmd || c$mysql$cmd != "login" )
+        return;
+    c$mysql$auth_success = T;
+    local session = get_mysql_session(c);
+    session$auth_success = T;
+    }
+
+event mysql_error(c: connection, code: count, msg: string) &priority=0
+    {
+    if ( ! c?$mysql )
+        return;
+    c$mysql$error_code = code;
+    if ( c$mysql?$cmd && c$mysql$cmd == "login" )
+        {
+        c$mysql$auth_success = F;
+        local session = get_mysql_session(c);
+        session$auth_success = F;
+        }
+    }
+
+event mysql_eof(c: connection, is_intermediate: bool) &priority=0
+    {
+    if ( is_intermediate || ! c?$mysql || ! c$mysql?$cmd || c$mysql$cmd != "login" )
+        return;
+    if ( ! c$mysql?$auth_success )
+        {
+        c$mysql$auth_success = T;
+        local session = get_mysql_session(c);
+        session$auth_success = T;
+        }
+    }
+
+event mysql_result_row(c: connection, row: string_vec) &priority=0
+    {
+    if ( ! c?$mysql )
+        return;
+    if ( ! c$mysql?$result_rows )
+        c$mysql$result_rows = 0;
+    if ( ! c$mysql?$result_bytes )
+        c$mysql$result_bytes = 0;
+    c$mysql$result_rows += 1;
+
+    local i: count = 0;
+    while ( i < |row| )
+        {
+        c$mysql$result_bytes += |row[i]|;
+        ++i;
+        }
+    }
+
+# --- PostgreSQL -------------------------------------------------------------
+redef record PostgreSQL::State += {
+    auth_pending: bool &default=F;
+    query_start: time &optional;
+};
+
+redef record PostgreSQL::Info += {
+    # SSL negotiation result: true if the server accepted TLS ("S").
+    tls: bool &log &optional;
+    # Last authentication request method, if observed.
+    auth_method: string &log &optional;
+    # Authentication result, when authentication_ok/error is observable.
+    auth_success: bool &log &optional;
+    # SQLSTATE from the ErrorResponse field with code "C".
+    error_code: string &log &optional;
+    # SimpleQuery -> ReadyForQuery duration; absent for other query paths.
+    query_duration: interval &log &optional;
+};
+
+event PostgreSQL::ssl_reply(c: connection, b: string) &priority=5
+    {
+    # ssl_request (stock, priority 0) creates c$postgresql first. If it is not
+    # present, skip rather than fabricate a record.
+    if ( c?$postgresql )
+        c$postgresql$tls = (b == "S");
+    }
+
+event PostgreSQL::authentication_request(c: connection, identifier: count, data: string) &priority=-1
+    {
+    if ( ! c?$postgresql || ! c?$postgresql_state )
+        return;
+    c$postgresql$auth_method = PostgreSQL::auth_ids[identifier];
+    c$postgresql_state$auth_pending = T;
+    }
+
+event PostgreSQL::authentication_ok(c: connection) &priority=-1
+    {
+    if ( ! c?$postgresql || ! c?$postgresql_state )
+        return;
+    c$postgresql$auth_success = T;
+    c$postgresql_state$auth_pending = F;
+    }
+
+event PostgreSQL::error_response_identified_field(c: connection, code: string, value: string) &priority=-1
+    {
+    if ( c?$postgresql && code == "C" )
+        c$postgresql$error_code = value;
+    }
+
+event PostgreSQL::error_response(c: connection) &priority=5
+    {
+    if ( ! c?$postgresql || ! c?$postgresql_state )
+        return;
+    if ( c$postgresql_state$auth_pending )
+        {
+        c$postgresql$auth_success = F;
+        c$postgresql_state$auth_pending = F;
+        }
+    }
+
+event PostgreSQL::simple_query(c: connection, query: string) &priority=-5
+    {
+    if ( c?$postgresql_state )
+        c$postgresql_state$query_start = network_time();
+    }
+
+event PostgreSQL::ready_for_query(c: connection, transaction_status: string) &priority=5
+    {
+    if ( c?$postgresql && c?$postgresql_state && c$postgresql_state?$query_start )
+        {
+        c$postgresql$query_duration = network_time() - c$postgresql_state$query_start;
+        delete c$postgresql_state$query_start;
+        }
+    }
+
+# --- Redis ------------------------------------------------------------------
+type NsmbitRedisSession: record {
+    acl_user: string &optional;
+    client_name: string &optional;
+    db_index: string &optional;
+};
+
+redef record connection += {
+    nsmbit_redis_session: NsmbitRedisSession &optional;
+};
+
+redef record Redis::Info += {
+    # ACL user from AUTH/HELLO, copied onto subsequent command rows.
+    acl_user: string &log &optional;
+    # Client name from CLIENT SETNAME / HELLO SETNAME.
+    client_name: string &log &optional;
+    # DB index from SELECT, as the raw argument string.
+    db_index: string &log &optional;
+    # True if the connection has SSL state; Redis-over-TLS is usually not
+    # parsed by the Redis analyzer, so this is only set on parsed records.
+    tls: bool &log &optional;
+    # Redis error code (first token of the error reply, e.g. ERR/WRONGTYPE).
+    error_code: string &log &optional;
+    # Raw AUTH password/value, only on the AUTH/HELLO row. User-approved raw;
+    # gated by capture_redis_auth. The Redis analyzer caps event strings at
+    # Redis::max_value_size (250 bytes stock), so longer secrets may truncate.
+    auth_value: string &log &optional;
+};
+
+function get_redis_session(c: connection): NsmbitRedisSession
+    {
+    if ( ! c?$nsmbit_redis_session )
+        c$nsmbit_redis_session = NsmbitRedisSession();
+    return c$nsmbit_redis_session;
+    }
+
+event Redis::command(c: connection, cmd: Redis::Command) &priority=-5
+    {
+    if ( ! c?$redis )
+        return;
+
+    local session = get_redis_session(c);
+    if ( session?$acl_user )
+        c$redis$acl_user = session$acl_user;
+    if ( session?$client_name )
+        c$redis$client_name = session$client_name;
+    if ( session?$db_index )
+        c$redis$db_index = session$db_index;
+    c$redis$tls = c?$ssl;
+
+    if ( |cmd$raw| == 0 )
+        return;
+
+    local verb = to_lower(cmd$raw[0]);
+
+    if ( verb == "auth" )
+        {
+        if ( |cmd$raw| >= 3 )
+            {
+            session$acl_user = cmd$raw[1];
+            c$redis$acl_user = cmd$raw[1];
+            if ( capture_redis_auth )
+                c$redis$auth_value = cmd$raw[2];
+            }
+        else if ( |cmd$raw| == 2 )
+            {
+            if ( capture_redis_auth )
+                c$redis$auth_value = cmd$raw[1];
+            }
+        }
+    else if ( verb == "hello" )
+        {
+        local i: count = 1;
+        local token: string;
+        while ( i < |cmd$raw| )
+            {
+            token = to_lower(cmd$raw[i]);
+            if ( token == "auth" && i + 2 < |cmd$raw| )
+                {
+                session$acl_user = cmd$raw[i + 1];
+                c$redis$acl_user = cmd$raw[i + 1];
+                if ( capture_redis_auth )
+                    c$redis$auth_value = cmd$raw[i + 2];
+                i += 3;
+                }
+            else if ( token == "setname" && i + 1 < |cmd$raw| )
+                {
+                session$client_name = cmd$raw[i + 1];
+                c$redis$client_name = cmd$raw[i + 1];
+                i += 2;
+                }
+            else
+                ++i;
+            }
+        }
+    else if ( verb == "client" && |cmd$raw| >= 3 && to_lower(cmd$raw[1]) == "setname" )
+        {
+        session$client_name = cmd$raw[2];
+        c$redis$client_name = cmd$raw[2];
+        }
+    else if ( verb == "select" && |cmd$raw| >= 2 )
+        {
+        session$db_index = cmd$raw[1];
+        c$redis$db_index = cmd$raw[1];
+        }
+    }
+
+event Redis::error(c: connection, data: Redis::ReplyData) &priority=5
+    {
+    if ( ! c?$redis )
+        return;
+
+    # Redis error replies carry a leading '-' in the wire format. Strip it if
+    # present and take the first token as the error code.
+    local value = data$value;
+    if ( |value| > 0 && sub_bytes(value, 1, 1) == "-" )
+        value = sub_bytes(value, 2, |value| - 1);
+    local space = strstr(value, " ");
+    if ( space > 1 )
+        c$redis$error_code = sub_bytes(value, 1, space - 1);
+    else if ( |value| > 0 )
+        c$redis$error_code = value;
+    }
+
+# --- TLS certificate chains -------------------------------------------------
+# Zeek 9.0.1 ssl.log already has validation_status (stock local.zeek loads
+# policy/protocols/ssl/validate-certs.zeek) and cert_chain_fps/
+# client_cert_chain_fps. It does NOT have cert_chain_fuids/
+# client_cert_chain_fuids, so derive them from the existing
+# SSL::Info$cert_chain / client_cert_chain (vector of Files::Info) before the
+# SSL record is written.
+redef record SSL::Info += {
+    cert_chain_fuids: vector of string &log &optional;
+    client_cert_chain_fuids: vector of string &log &optional;
+};
+
+# ssl/files.zeek's ssl_finishing hook runs at priority 20 and fills the fps
+# vectors; this hook runs after it and before ssl_established's priority -5
+# finish()/Log::write. If the certificate files were not parsed, the vectors
+# stay unset (pcap/plugin limitation).
+hook SSL::ssl_finishing(c: connection) &priority=15
+    {
+    if ( c?$ssl && c$ssl?$cert_chain )
+        {
+        local cert_fuids: vector of string = vector();
+        local cert_i: count = 0;
+        while ( cert_i < |c$ssl$cert_chain| )
+            {
+            cert_fuids += c$ssl$cert_chain[cert_i]$fuid;
+            ++cert_i;
+            }
+        if ( |cert_fuids| > 0 )
+            c$ssl$cert_chain_fuids = cert_fuids;
+        }
+
+    if ( c?$ssl && c$ssl?$client_cert_chain )
+        {
+        local client_fuids: vector of string = vector();
+        local client_i: count = 0;
+        while ( client_i < |c$ssl$client_cert_chain| )
+            {
+            client_fuids += c$ssl$client_cert_chain[client_i]$fuid;
+            ++client_i;
+            }
+        if ( |client_fuids| > 0 )
+            c$ssl$client_cert_chain_fuids = client_fuids;
+        }
+    }
+
+# Known P1 limitations (reported, not faked):
+#   * MySQL over TLS: mysql_ssl_request is observed, but the encrypted handshake
+#     may not be parsed, so no mysql.log row (and no tls/auth_success) may exist.
+#   * MySQL result-set bytes/rows: result_rows/result_bytes come from
+#     mysql_result_row; an empty result set leaves them unset.
+#   * PostgreSQL query duration is only available for SimpleQuery ->
+#     ReadyForQuery; extended-protocol queries have no start event here.
+#     Result-set byte size has no stock event; stock rows counts rows.
+#   * Redis-over-TLS is generally not parsed by the Redis analyzer; tls is only
+#     emitted on parsed Redis rows. Redis::max_value_size (250) may truncate
+#     long AUTH values. Pipelined error replies may attach error_code to the
+#     record currently being logged.
+#   * SSL cert chain fuids require the certificate files to be parsed; empty
+#     chains leave the vectors unset.
