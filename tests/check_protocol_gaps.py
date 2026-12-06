@@ -438,26 +438,46 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
             print(f"blocked: {msg}", file=sys.stderr)
             blocked.append("TLS: " + msg)
         else:
-            if "validation_status" not in ssl_rows[0]:
-                msg = ("ssl.log rows do not carry validation_status; TLS validation unverified "
-                       "(未测/实现缺口)")
+            print(f"ssl.log rows ({len(ssl_rows)}):", file=sys.stderr)
+            for row in ssl_rows:
+                print(f"  {row}", file=sys.stderr)
+            tls_rows = [r for r in ssl_rows if r.get("id.orig_p") == 40700]
+            if not tls_rows:
+                tls_rows = [r for r in ssl_rows if r.get("server_name") == "example.test"]
+            if not tls_rows:
+                return fail("ssl.log: no row for the TLS test connection (id.orig_p=40700)")
+            tls = tls_rows[0]
+            if tls.get("server_name") != "example.test":
+                return fail(f"ssl.log server_name expected 'example.test', "
+                            f"got {tls.get('server_name')!r}")
+            if "validation_status" not in tls:
+                msg = ("ssl.log row does not carry validation_status; TLS validation "
+                       "unverified (未测/实现缺口)")
                 print(f"blocked: {msg}", file=sys.stderr)
                 blocked.append("TLS: " + msg)
-            else:
-                for row in ssl_rows:
-                    if "validation_status" not in row:
-                        return fail(f"ssl.log TLS row missing validation_status: {row}")
-                    if not str(row.get("validation_status", "")):
-                        return fail(f"ssl.log validation_status expected non-empty, "
-                                    f"got {row.get('validation_status')!r}")
-                print(f"tls OK: validation_status="
-                      f"{[r.get('validation_status') for r in ssl_rows]}")
-            for field in ("cert_chain_fps", "cert_chain_fuids", "client_cert_chain_fuids"):
-                if not any(field in row for row in ssl_rows):
-                    msg = (f"ssl.log has no {field}; certificate-chain field coverage unverified "
-                           f"(未测/实现缺口)")
+            elif not str(tls.get("validation_status", "")):
+                return fail(f"ssl.log validation_status expected non-empty, "
+                            f"got {tls.get('validation_status')!r}")
+            for field in ("cert_chain_fps", "cert_chain_fuids"):
+                if field not in tls:
+                    msg = (f"ssl.log row does not carry {field}; TLS certificate-chain "
+                           f"field unverified (未测/实现缺口)")
                     print(f"blocked: {msg}", file=sys.stderr)
                     blocked.append("TLS: " + msg)
+                elif not tls.get(field):
+                    return fail(f"ssl.log {field} expected non-empty, got {tls.get(field)!r}")
+            # No client certificate was sent, so the client chain must be absent.
+            if "client_cert_chain_fuids" in tls:
+                return fail("ssl.log client_cert_chain_fuids must be absent for a "
+                            "server-only certificate chain")
+            if "cert_chain_fps" in tls or "cert_chain_fuids" in tls:
+                print(
+                    f"tls OK: server_name={tls.get('server_name')!r} "
+                    f"validation_status={tls.get('validation_status', 'blocked')!r} "
+                    f"cert_chain_fps={tls.get('cert_chain_fps', 'blocked')!r} "
+                    f"cert_chain_fuids={tls.get('cert_chain_fuids', 'blocked')!r} "
+                    f"client_cert_chain_fuids=absent"
+                )
 
     if blocked:
         print("phase4 protocol gaps: some protocols BLOCKED (未测/实现缺口):", file=sys.stderr)

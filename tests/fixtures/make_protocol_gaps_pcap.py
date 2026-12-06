@@ -21,6 +21,7 @@ or image work. It is used by GitHub Actions only.
 
 from __future__ import annotations
 
+import os
 import struct
 import subprocess
 import sys
@@ -634,6 +635,70 @@ def mysql_frames(user: str = "user", database: str = "db") -> list[bytes]:
     return session_frames(40602, 1000, 5000, exchanges, server_port=3306)
 
 
+# ---------------------------------------------------------------------------
+# TLS: minimal ClientHello/ServerHello + Certificate carrying a CI-generated
+# self-signed test certificate. The certificate is generated with openssl in
+# CI (never a real/sensitive cert) and embedded in the pcap.
+# ---------------------------------------------------------------------------
+
+def tls_record(record_type: int, version: bytes, payload: bytes) -> bytes:
+    return bytes([record_type]) + version + struct.pack("!H", len(payload)) + payload
+
+
+def tls_client_hello(server_name: str = "example.test") -> bytes:
+    name = server_name.encode("ascii")
+    entry = b"\x00" + struct.pack("!H", len(name)) + name
+    sni_data = struct.pack("!H", len(entry)) + entry
+    extensions = struct.pack("!HH", 0x0000, len(sni_data)) + sni_data
+    body = (b"\x03\x03" + bytes(range(32)) + b"\x00"
+            + b"\x00\x02\x00\x2f" + b"\x01\x00"
+            + struct.pack("!H", len(extensions)) + extensions)
+    handshake = b"\x01" + struct.pack("!I", len(body))[1:] + body
+    return tls_record(0x16, b"\x03\x01", handshake)
+
+
+def tls_server_hello() -> bytes:
+    body = b"\x03\x03" + bytes(range(32)) + b"\x00" + b"\x00\x2f" + b"\x00"
+    handshake = b"\x02" + struct.pack("!I", len(body))[1:] + body
+    return tls_record(0x16, b"\x03\x03", handshake)
+
+
+def tls_certificate(der_cert: bytes) -> bytes:
+    cert_list = struct.pack("!I", len(der_cert))[1:] + der_cert
+    body = struct.pack("!I", len(cert_list))[1:] + cert_list
+    handshake = b"\x0b" + struct.pack("!I", len(body))[1:] + body
+    return tls_record(0x16, b"\x03\x03", handshake)
+
+
+def self_signed_der() -> bytes:
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        key = os.path.join(tmp, "key.pem")
+        cert = os.path.join(tmp, "cert.pem")
+        der = os.path.join(tmp, "cert.der")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", key, "-out", cert, "-days", "1",
+             "-subj", "/CN=example.test"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["openssl", "x509", "-in", cert, "-outform", "DER", "-out", der],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        with open(der, "rb") as handle:
+            return handle.read()
+
+
+def tls_frames(der_cert: bytes) -> list[bytes]:
+    exchanges = [
+        (True, FLAG_PSH | FLAG_ACK, tls_client_hello("example.test")),
+        (False, FLAG_PSH | FLAG_ACK, tls_server_hello()),
+        (False, FLAG_PSH | FLAG_ACK, tls_certificate(der_cert)),
+    ]
+    return session_frames(40700, 1000, 5000, exchanges, server_port=443)
+
+
 def vlan_frames() -> tuple[list[bytes], list[bytes]]:
     control = handshake_frames(40501, 1000, 5000)
     control += teardown_frames(40501, 1001, 5001)
@@ -653,6 +718,7 @@ def generate_all(out_dir: str) -> dict[str, int]:
         + postgresql_frames()
         + mysql_frames()
         + smb2_logon_frames()
+        + tls_frames(self_signed_der())
     )
     stats = {}
     stats["gaps"] = build_pcap(f"{out_dir}/protocol-gaps.pcap", gaps_frames)
