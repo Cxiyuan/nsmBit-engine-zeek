@@ -41,6 +41,9 @@ customer data is present.
 ## Integrity
 
 `engine-ci` runs Zeek over the committed bytes; the expected field values in
-`tests/check_protocol_gaps.py` (SMB1/SMB2 modes) match these traces. Do not edit
-or regenerate these files. If a different upstream tag is required, re-download
-the files, update this sha256 table and the checker expectations in one PR.
+`tests/check_protocol_gaps.py` (SMB1/SMB2 modes) match these traces. The traces
+carry NIC-offload checksums, so `ci.sh` runs Zeek with `-C` (checksum validation
+off only, as the upstream btest harness does); packet contents are still parsed
+normally. Do not edit or regenerate these files. If a different upstream tag is
+required, re-download the files, update this sha256 table and the checker
+expectations in one PR.
