@@ -79,12 +79,15 @@ def assert_vlan_mode(conn_path: str) -> int:
     tagged = _by_orig_p(records, VLAN_TAGGED_ORIG_P)
     control = _by_orig_p(records, VLAN_CONTROL_ORIG_P)
     if tagged is None:
-        # Diagnostic: dump what id.orig_p values the engine actually wrote so
-        # the missing VLAN connection is visible rather than silently passed.
-        found_p = sorted({r.get("id.orig_p") for n, r in records if r.get("id.orig_p") is not None})
+        # Diagnostic: dump all conn.log records so the missing 802.1Q connection
+        # is visible instead of silently passed.
         print(
-            f"diagnostic: conn.log id.orig_p values found: {found_p}", file=sys.stderr
+            f"diagnostic: conn.log id.orig_p={[r.get('id.orig_p') for n, r in records]}; "
+            f"first 12 records:", file=sys.stderr
         )
+        for n, r in records[:12]:
+            print(f"  #{n} id.orig_p={r.get('id.orig_p')} vlan={r.get('vlan')} "
+                  f"inner_vlan={r.get('inner_vlan')} proto={r.get('proto')}", file=sys.stderr)
         return fail(f"conn.log: 802.1Q tagged connection {VLAN_TAGGED_ORIG_P} not found")
     if control is None:
         found_p = sorted({r.get("id.orig_p") for n, r in records if r.get("id.orig_p") is not None})

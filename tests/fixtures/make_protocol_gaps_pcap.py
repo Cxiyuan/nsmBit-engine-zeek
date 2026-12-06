@@ -72,9 +72,11 @@ def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, fl
     _next_ident += 1
 
     if vlan_id:
-        # Standard Ethernet frame: 0x0800 + 2-byte VLAN ID + 2-byte PVID
-        ethernet_header = dst_mac + src_mac + struct.pack("!H", 0x0800)
-        ethernet_header += struct.pack("!HH", vlan_id, vlan_pvid)
+        # Standard 802.1Q Ethernet frame: 6+6+2(ethertype 0x8100)+2(vlan id)+2(pvid)=18 bytes.
+        # Using 0x8100 (802.1Q ethertype) is required or Zeek does not recognize the
+        # frame as VLAN-tagged and will not emit conn.log vlan/inner_vlan.
+        ethernet_header = (dst_mac + src_mac + struct.pack("!H", 0x8100)
+                           + struct.pack("!HH", vlan_id, vlan_pvid))
     else:
         ethernet_header = dst_mac + src_mac + struct.pack("!H", 0x0800)
 
@@ -87,7 +89,8 @@ def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, fl
         "!HHIIBBHHH", src_port, dst_port, seq, ack, 5 << 4, flags, 65535, tcp_checksum, 0
     )
 
-    total_length = 20 + len(tcp_header) + len(payload)
+    ethernet_len = len(ethernet_header)
+    total_length = 20 + len(tcp_header) + len(payload) + ethernet_len
     ip_header = struct.pack(
         "!BBHHHBBH4s4s",
         0x45, 0, total_length, ident, 0x4000, 64, 6, 0, src_ip, dst_ip,
