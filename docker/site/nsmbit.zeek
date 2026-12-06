@@ -1091,32 +1091,129 @@ const capture_redis_auth: bool = T &redef;
 # SMB command log and conn VLAN fields come from the stock policies loaded at
 # the top: policy/protocols/smb/log-cmds.zeek (smb_cmd.log with SMB::CmdInfo)
 # and policy/protocols/conn/vlan-logging.zeek (Conn::Info vlan/inner_vlan).
-# No custom fields are invented for those.
+# No new log stream is created here and the stock log-cmds policy is neither
+# copied nor modified. Only missing SMB::CmdInfo fields are filled.
 #
-# SMB2 fills SMB::State.current_tree$path/share_type but does not copy them to
-# SMB::CmdInfo$tree/$tree_service (only the stock SMB1 TREE_CONNECT handlers
-# do). NTLM Type3 sets c$ntlm$username but no SMB script copies it to
-# CmdInfo$username. Copy both here, additively and only when present.
+# Stock ordering (Zeek 9.0.1), which drives how fields must be propagated:
+#   * The SMB analyzer raises smb2_message/smb1_message as soon as the PDU
+#     header is parsed, before the body-specific events (for example
+#     smb2_tree_connect_response). The body is parsed afterwards.
+#   * base/protocols/smb/smb2-main.zeek sets current_cmd/current_tree at
+#     smb2_message &priority=5. policy/protocols/smb/log-cmds.zeek writes the
+#     smb_cmd row at smb2_message &priority=-5, for responses only.
+#   * Therefore the TREE_CONNECT response row is written before the response
+#     body carrying the real share_type is parsed. A TREE_CONNECT row itself
+#     cannot get tree_service under the stock ordering; later CREATE/WRITE/
+#     READ/CLOSE rows can, because the share type is cached when the response
+#     body is parsed and propagated on the following messages.
+#   * NEGOTIATE, SESSION_SETUP_ANDX and TREE_CONNECT_ANDX are in the stock
+#     deferred_logging_cmds set and produce no smb_cmd row on success. Later
+#     non-deferred SMB1 commands (TRANS2, NT_CREATE_ANDX, ...) do. Stock
+#     smb1_message &priority=5 already copies current_tree$path/$service to
+#     current_cmd$tree/$tree_service, so SMB1 tree fields are not recreated
+#     here; only the connection-level NTLM username is propagated.
+#   * SMB::TreeInfo$share_type has &default="DISK". That default is not proof
+#     that a TREE_CONNECT response was parsed, so it is never used here as a
+#     real share type. Only SMB2::share_types[response$share_type], extracted
+#     from a parsed response body, is cached below.
+#   * Every filled field is &optional in SMB::CmdInfo: when the source value
+#     is absent the field stays absent instead of being fabricated.
+#
 # SMB2 has no subcommand concept: sub_command remains SMB1-only (set by the
 # stock SMB1 TRANS2/TRANS handlers); SMB2 sub_command is not applicable.
+
+# Connection-level cache of real SMB2 share types. SMB2 tree ids are scoped to
+# a session, so the key is "session_id:tree_id" (SMB3 may multiplex sessions on
+# one TCP connection). The cache is kept on the connection rather than in
+# SMB::CmdInfo so the stock log schema is not polluted. It is populated only
+# from a parsed TREE_CONNECT response body.
+redef record connection += {
+    nsmbit_smb2_tree_share_types: table[string] of string &optional;
+};
+
+function nsmbit_smb2_tree_key(hdr: SMB2::Header): string
+    {
+    return fmt("%d:%d", hdr$session_id, hdr$tree_id);
+    }
+
+# TREE_CONNECT request body: record the share path on the in-flight command so
+# the TREE_CONNECT row still carries tree. Stock smb2_tree_connect_request
+# runs at &priority=5 and only sets current_tree$path.
 event smb2_tree_connect_request(c: connection, hdr: SMB2::Header, path: string) &priority=0
     {
     if ( c?$smb_state && c$smb_state?$current_cmd )
         c$smb_state$current_cmd$tree = path;
     }
 
+# TREE_CONNECT response body: cache the share type that was actually parsed
+# from the response. The stock handler at &priority=5 maps response$share_type
+# into current_tree$share_type; this handler runs after it. The row for this
+# response was already written by smb2_message &priority=-5, which is the stock
+# ordering limitation described above. Do not fall back to
+# TreeInfo$share_type, whose &default="DISK" would fabricate a value.
 event smb2_tree_connect_response(c: connection, hdr: SMB2::Header,
-                                 response: SMB2::TreeConnectResponse) &priority=0
+                                 response: SMB2::TreeConnectResponse) &priority=-10
     {
-    if ( c?$smb_state && c$smb_state?$current_cmd )
-        c$smb_state$current_cmd$tree_service =
-            SMB2::share_types[response$share_type];
+    if ( ! c?$nsmbit_smb2_tree_share_types )
+        c$nsmbit_smb2_tree_share_types = table();
+
+    c$nsmbit_smb2_tree_share_types[nsmbit_smb2_tree_key(hdr)] =
+        SMB2::share_types[response$share_type];
     }
 
+# Remove the cached share type when the tree is disconnected. A later
+# TREE_CONNECT response for the same session/tree key would overwrite it, but
+# deleting here keeps the table bounded on long-lived connections. The stock
+# SMB2 analyzer emits no LOGOFF body event in Zeek 9.0.1, so TREE_DISCONNECT is
+# the cleanup point available to policy scripts.
+event smb2_tree_disconnect_request(c: connection, hdr: SMB2::Header) &priority=0
+    {
+    if ( c?$nsmbit_smb2_tree_share_types )
+        delete c$nsmbit_smb2_tree_share_types[nsmbit_smb2_tree_key(hdr)];
+    }
+
+# Per-command SMB2 propagation, between stock &priority=5 (current_cmd and
+# current_tree are ready) and stock &priority=-5 (the row is written). Copy
+# connection state only when it exists; absent values stay absent.
+event smb2_message(c: connection, hdr: SMB2::Header, is_orig: bool) &priority=0
+    {
+    if ( ! c?$smb_state || ! c$smb_state?$current_cmd )
+        return;
+
+    if ( c?$ntlm && c$ntlm?$username )
+        c$smb_state$current_cmd$username = c$ntlm$username;
+
+    if ( c$smb_state?$current_tree && c$smb_state$current_tree?$path )
+        c$smb_state$current_cmd$tree = c$smb_state$current_tree$path;
+
+    local key = nsmbit_smb2_tree_key(hdr);
+    if ( c?$nsmbit_smb2_tree_share_types &&
+         key in c$nsmbit_smb2_tree_share_types )
+        c$smb_state$current_cmd$tree_service =
+            c$nsmbit_smb2_tree_share_types[key];
+    }
+
+# Per-command SMB1 username propagation. Stock smb1_message &priority=5 already
+# sets current_cmd$tree/$tree_service from the connection's current tree, so
+# those are not recreated here. Only the connection-level NTLM username is
+# copied, so later non-deferred SMB1 rows carry the authenticated user.
+event smb1_message(c: connection, hdr: SMB1::Header, is_orig: bool) &priority=0
+    {
+    if ( ! c?$smb_state || ! c$smb_state?$current_cmd )
+        return;
+
+    if ( c?$ntlm && c$ntlm?$username )
+        c$smb_state$current_cmd$username = c$ntlm$username;
+    }
+
+# NTLM Type3 sets c$ntlm$username in stock base/protocols/ntlm/main.zeek at
+# &priority=5; this handler runs after it. It only fills the command that is in
+# flight during SESSION_SETUP, so that row can carry the user immediately.
+# Later commands are filled by the smb2_message/smb1_message handlers above.
 event ntlm_authenticate(c: connection, request: NTLM::Authenticate) &priority=-5
     {
-    if ( c?$smb_state && c$smb_state?$current_cmd && request?$user_name )
-        c$smb_state$current_cmd$username = request$user_name;
+    if ( c?$smb_state && c$smb_state?$current_cmd && c?$ntlm && c$ntlm?$username )
+        c$smb_state$current_cmd$username = c$ntlm$username;
     }
 
 # --- MySQL ------------------------------------------------------------------
