@@ -390,37 +390,46 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
             print(f"smb_cmd.log rows ({len(smb_rows)}):", file=sys.stderr)
             for row in smb_rows:
                 print(f"  {row}", file=sys.stderr)
-            base = smb_rows[0]
-            for field in ("command", "status", "rtt"):
-                if field not in base:
-                    return fail(f"smb_cmd.log row missing field {field!r}; got {base}")
-            if not str(base.get("status", "")):
-                return fail(f"smb_cmd.log status expected non-empty, got {base.get('status')!r}")
-            sub_rows = [r for r in smb_rows if "sub_command" in r]
-            tree_rows = [r for r in smb_rows if "tree" in r]
-            user_rows = [r for r in smb_rows if str(r.get("username", ""))]
-            if not sub_rows:
-                msg = ("smb_cmd.log: no row carries sub_command; SMB sub_command unverified "
-                       "(未测/实现缺口)")
+            smb2_rows = [r for r in smb_rows if r.get("id.orig_p") == 40502]
+            if not smb2_rows:
+                msg = "smb_cmd.log has no SMB2 rows (id.orig_p=40502)"
                 print(f"blocked: {msg}", file=sys.stderr)
                 blocked.append("SMB2: " + msg)
-            if not tree_rows:
-                msg = ("smb_cmd.log: no row carries tree; SMB tree unverified (未测/实现缺口)")
-                print(f"blocked: {msg}", file=sys.stderr)
-                blocked.append("SMB2: " + msg)
-            if not user_rows:
-                msg = ("smb_cmd.log: no row carries username (no NTLMSSP logon); SMB username "
-                       "unverified (未测/实现缺口)")
-                print(f"blocked: {msg}", file=sys.stderr)
-                blocked.append("SMB2: " + msg)
-            sub_v = sub_rows[0].get("sub_command") if sub_rows else "blocked"
-            tree_v = tree_rows[0].get("tree") if tree_rows else "blocked"
-            user_v = user_rows[0].get("username") if user_rows else "blocked"
-            print(
-                f"smb OK: commands={[r.get('command') for r in smb_rows]!r} "
-                f"sub_command={sub_v!r} status={base.get('status')!r} "
-                f"rtt={base.get('rtt')!r} tree={tree_v!r} username={user_v!r}"
-            )
+            else:
+                base = smb2_rows[0]
+                for field in ("command", "status", "rtt"):
+                    if field not in base:
+                        return fail(f"smb_cmd.log SMB2 row missing field {field!r}; got {base}")
+                if not str(base.get("status", "")):
+                    return fail(f"smb_cmd.log SMB2 status expected non-empty, "
+                                f"got {base.get('status')!r}")
+                tree_rows = [r for r in smb2_rows if "tree" in r]
+                service_rows = [r for r in smb2_rows if "tree_service" in r]
+                user_rows = [r for r in smb2_rows if str(r.get("username", ""))]
+                if not tree_rows:
+                    return fail("smb_cmd.log SMB2: no row carries tree")
+                if not service_rows:
+                    return fail("smb_cmd.log SMB2: no row carries tree_service")
+                if not user_rows:
+                    return fail("smb_cmd.log SMB2: no row carries username")
+                expected_tree = "\\\\192.0.2.20\\share"
+                if tree_rows[0].get("tree") != expected_tree:
+                    return fail(f"smb_cmd.log SMB2 tree expected {expected_tree!r}, "
+                                f"got {tree_rows[0].get('tree')!r}")
+                if service_rows[0].get("tree_service") != "DISK":
+                    return fail(f"smb_cmd.log SMB2 tree_service expected 'DISK', "
+                                f"got {service_rows[0].get('tree_service')!r}")
+                if user_rows[0].get("username") != "user":
+                    return fail(f"smb_cmd.log SMB2 username expected 'user', "
+                                f"got {user_rows[0].get('username')!r}")
+                print(
+                    f"smb2 OK: commands={[r.get('command') for r in smb2_rows]!r} "
+                    f"status={base.get('status')!r} rtt={base.get('rtt')!r} "
+                    f"tree={tree_rows[0].get('tree')!r} "
+                    f"tree_service={service_rows[0].get('tree_service')!r} "
+                    f"username={user_rows[0].get('username')!r}; "
+                    f"sub_command=not applicable to SMB2"
+                )
 
     # ---- TLS (blocked if ssl.log missing; cert chain may be blocked) -------------
     ssl_path = logs / "ssl.log"
