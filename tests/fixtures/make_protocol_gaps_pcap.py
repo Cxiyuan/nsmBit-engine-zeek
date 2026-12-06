@@ -342,43 +342,156 @@ def postgresql_frames() -> list[bytes]:
 
 
 # ---------------------------------------------------------------------------
-# Best-effort SMB2 LOGON and MySQL handshake frames. These are minimal wire
-# frames; if Zeek's analyzers do not accept them, the corresponding log rows
-# are absent and the test reports 未测/实现缺口 instead of asserting green.
+# SMB2 over Direct TCP: 4-byte transport header (0x00 + 3-byte big-endian
+# length), then a 64-byte SMB2 header and the command body. Sequence:
+# NEGOTIATE -> SESSION_SETUP -> TREE_CONNECT -> CREATE -> WRITE -> READ -> CLOSE.
+# All integers are little-endian per MS-SMB2.
 # ---------------------------------------------------------------------------
 
-def smb2_logon(user: str = "user", password: str = "password") -> bytes:
-    hdr = b"\xAA\x55"
-    hdr += struct.pack("!H", 0x0200)  # SMB version
-    hdr += struct.pack("!H", 0x0000)  # opcode
-    hdr += struct.pack("!H", 0x0000)  # status
-    hdr += b"\x00" * 4  # flags
-    hdr += b"\x00" * 4  # flags2
-    hdr += b"\x00" * 4  # compression
-    hdr += b"\x00" * 8  # offset
-    hdr += b"\x00" * 4  # crc
-    hdr += b"\x00" * 4  # next_catinfo
-    hdr += b"\x00" * 16  # cat_info
+SMB2_FILE_ID = b"\x01" * 16
 
-    cmd = hdr
-    cmd += struct.pack("!HH", 0x0000, 0x0000)  # opcode, status
-    cmd += b"\x00" * 4 + b"\x00" * 4 + b"\x00" * 4  # flags, flags2, compression
-    cmd += struct.pack("!I", 0x0000)  # command = SMB2 LOGON
-    cmd += struct.pack("!Q", 0)  # ctab
-    cmd += struct.pack("!Q", 0)  # position
-    cmd += struct.pack("!Q", 0)  # offset
-    cmd += struct.pack("!Q", 0)  # compaction
-    cmd += struct.pack("!I", 0)  # crc
 
-    guid = b"\x00" * 16
-    payload = (
-        struct.pack("!IIHHII", 0x00000001, 0x00000000, 0x0000, 0x0000,
-                    0x00000000, 0x00000001)
-        + user.encode() + b"\x00" * 6 + b"\x00" * 6
-        + password.encode() + b"\x00" * 6 + b"\x00" * 6
-    )
-    segment = cmd + guid + struct.pack("!I", len(payload)) + payload
-    return segment
+def smb2_transport(packet: bytes) -> bytes:
+    return b"\x00" + len(packet).to_bytes(3, "big") + packet
+
+
+def smb2_header(command: int, message_id: int, tree_id: int = 0,
+                session_id: int = 0, flags: int = 0, status: int = 0) -> bytes:
+    return (b"\xfeSMB" + struct.pack("<H", 64) + struct.pack("<H", 0)
+            + struct.pack("<I", status) + struct.pack("<H", command)
+            + struct.pack("<H", 1) + struct.pack("<I", flags)
+            + struct.pack("<I", 0) + struct.pack("<Q", message_id)
+            + struct.pack("<I", 0xFEFF) + struct.pack("<I", tree_id)
+            + struct.pack("<Q", session_id) + b"\x00" * 16)
+
+
+def smb2_negotiate_request(message_id: int = 0) -> bytes:
+    body = (struct.pack("<H", 36) + struct.pack("<H", 1) + struct.pack("<H", 1)
+            + struct.pack("<H", 0) + struct.pack("<I", 0) + b"\x11" * 16
+            + struct.pack("<Q", 0) + struct.pack("<H", 0x0202))
+    return smb2_transport(smb2_header(0, message_id) + body)
+
+
+def smb2_negotiate_response(message_id: int = 0) -> bytes:
+    body = (struct.pack("<H", 65) + struct.pack("<H", 1)
+            + struct.pack("<H", 0x0202) + struct.pack("<H", 0)
+            + b"\x22" * 16 + struct.pack("<I", 0)
+            + struct.pack("<I", 0x100000) + struct.pack("<I", 0x100000)
+            + struct.pack("<I", 0x100000)
+            + struct.pack("<Q", 0) + struct.pack("<Q", 0)
+            + struct.pack("<H", 0) + struct.pack("<H", 0) + struct.pack("<I", 0))
+    return smb2_transport(smb2_header(0, message_id, flags=1) + body)
+
+
+def smb2_session_setup_request(message_id: int = 1, security: bytes = b"") -> bytes:
+    offset = 64 + 24 if security else 0
+    body = (struct.pack("<H", 25) + bytes([0]) + bytes([1]) + struct.pack("<I", 0)
+            + struct.pack("<H", 0) + struct.pack("<H", offset)
+            + struct.pack("<H", len(security)) + struct.pack("<Q", 0) + security)
+    return smb2_transport(smb2_header(1, message_id) + body)
+
+
+def smb2_session_setup_response(message_id: int = 1, session_id: int = 1) -> bytes:
+    body = (struct.pack("<H", 9) + struct.pack("<H", 0)
+            + struct.pack("<H", 0) + struct.pack("<H", 0))
+    return smb2_transport(smb2_header(1, message_id, session_id=session_id, flags=1) + body)
+
+
+def smb2_tree_connect_request(message_id: int = 2, session_id: int = 1,
+                              path: str = "\\share") -> bytes:
+    encoded = path.encode("utf-16le") + b"\x00\x00"
+    body = (struct.pack("<H", 9) + struct.pack("<H", 0)
+            + struct.pack("<H", 64 + 8) + struct.pack("<H", len(encoded)) + encoded)
+    return smb2_transport(smb2_header(3, message_id, session_id=session_id) + body)
+
+
+def smb2_tree_connect_response(message_id: int = 2, session_id: int = 1,
+                               tree_id: int = 1) -> bytes:
+    body = (struct.pack("<H", 16) + bytes([1]) + bytes([0])
+            + struct.pack("<I", 0) + struct.pack("<I", 0)
+            + struct.pack("<I", 0x001F01FF))
+    return smb2_transport(smb2_header(3, message_id, tree_id=tree_id,
+                                      session_id=session_id, flags=1) + body)
+
+
+def smb2_create_request(message_id: int = 3, session_id: int = 1,
+                        tree_id: int = 1, name: str = "file.txt") -> bytes:
+    encoded = name.encode("utf-16le")
+    body = (struct.pack("<H", 57) + bytes([0]) + bytes([0]) + struct.pack("<I", 2)
+            + struct.pack("<Q", 0) + struct.pack("<Q", 0)
+            + struct.pack("<I", 0x0012019F) + struct.pack("<I", 0)
+            + struct.pack("<I", 3) + struct.pack("<I", 1) + struct.pack("<I", 0)
+            + struct.pack("<H", 64 + 56) + struct.pack("<H", len(encoded))
+            + struct.pack("<I", 0) + struct.pack("<I", 0) + encoded)
+    return smb2_transport(smb2_header(5, message_id, tree_id=tree_id,
+                                      session_id=session_id) + body)
+
+
+def smb2_create_response(message_id: int = 3, session_id: int = 1,
+                         tree_id: int = 1) -> bytes:
+    body = (struct.pack("<H", 89) + bytes([0]) + bytes([0]) + struct.pack("<I", 1)
+            + struct.pack("<Q", 0) * 4 + struct.pack("<Q", 0) + struct.pack("<Q", 0)
+            + struct.pack("<I", 0x80) + struct.pack("<I", 0)
+            + SMB2_FILE_ID + struct.pack("<I", 0) + struct.pack("<I", 0))
+    return smb2_transport(smb2_header(5, message_id, tree_id=tree_id,
+                                      session_id=session_id, flags=1) + body)
+
+
+def smb2_write_request(message_id: int = 4, session_id: int = 1,
+                       tree_id: int = 1, data: bytes = b"data") -> bytes:
+    body = (struct.pack("<H", 49) + struct.pack("<H", 64 + 48)
+            + struct.pack("<I", len(data)) + struct.pack("<Q", 0)
+            + SMB2_FILE_ID + struct.pack("<I", 0) + struct.pack("<I", 0)
+            + struct.pack("<H", 0) + struct.pack("<H", 0)
+            + struct.pack("<I", 0) + data)
+    return smb2_transport(smb2_header(9, message_id, tree_id=tree_id,
+                                      session_id=session_id) + body)
+
+
+def smb2_write_response(message_id: int = 4, session_id: int = 1,
+                        tree_id: int = 1, count: int = 4) -> bytes:
+    body = (struct.pack("<H", 17) + struct.pack("<H", 0)
+            + struct.pack("<I", count) + struct.pack("<I", 0)
+            + struct.pack("<H", 0) + struct.pack("<H", 0))
+    return smb2_transport(smb2_header(9, message_id, tree_id=tree_id,
+                                      session_id=session_id, flags=1) + body)
+
+
+def smb2_read_request(message_id: int = 5, session_id: int = 1,
+                      tree_id: int = 1, length: int = 4) -> bytes:
+    body = (struct.pack("<H", 49) + bytes([0]) + bytes([0])
+            + struct.pack("<I", length) + struct.pack("<Q", 0)
+            + SMB2_FILE_ID + struct.pack("<I", 0) + struct.pack("<I", 0)
+            + struct.pack("<I", 0) + struct.pack("<H", 0)
+            + struct.pack("<H", 0) + bytes([0]))
+    return smb2_transport(smb2_header(8, message_id, tree_id=tree_id,
+                                      session_id=session_id) + body)
+
+
+def smb2_read_response(message_id: int = 5, session_id: int = 1,
+                       tree_id: int = 1, data: bytes = b"data") -> bytes:
+    body = (struct.pack("<H", 17) + bytes([64 + 16]) + bytes([0])
+            + struct.pack("<I", len(data)) + struct.pack("<I", 0)
+            + struct.pack("<I", 0) + data)
+    return smb2_transport(smb2_header(8, message_id, tree_id=tree_id,
+                                      session_id=session_id, flags=1) + body)
+
+
+def smb2_close_request(message_id: int = 6, session_id: int = 1,
+                       tree_id: int = 1) -> bytes:
+    body = (struct.pack("<H", 24) + struct.pack("<H", 0)
+            + struct.pack("<I", 0) + SMB2_FILE_ID)
+    return smb2_transport(smb2_header(6, message_id, tree_id=tree_id,
+                                      session_id=session_id) + body)
+
+
+def smb2_close_response(message_id: int = 6, session_id: int = 1,
+                        tree_id: int = 1) -> bytes:
+    body = (struct.pack("<H", 60) + struct.pack("<H", 0) + struct.pack("<I", 0)
+            + struct.pack("<Q", 0) * 4 + struct.pack("<Q", 0) + struct.pack("<Q", 0)
+            + struct.pack("<I", 0x80))
+    return smb2_transport(smb2_header(6, message_id, tree_id=tree_id,
+                                      session_id=session_id, flags=1) + body)
 
 
 # ---------------------------------------------------------------------------
@@ -509,10 +622,23 @@ def generate_all(out_dir: str) -> dict[str, int]:
 
 
 def smb2_logon_frames() -> list[bytes]:
-    segment = smb2_logon("user", "password")
-    frames = write_segments(40502, 1000, 5000, [(FLAG_PSH | FLAG_ACK, segment)],
-                            server_port=445)
-    return frames
+    exchanges = [
+        (True, FLAG_PSH | FLAG_ACK, smb2_negotiate_request(0)),
+        (False, FLAG_PSH | FLAG_ACK, smb2_negotiate_response(0)),
+        (True, FLAG_PSH | FLAG_ACK, smb2_session_setup_request(1)),
+        (False, FLAG_PSH | FLAG_ACK, smb2_session_setup_response(1)),
+        (True, FLAG_PSH | FLAG_ACK, smb2_tree_connect_request(2)),
+        (False, FLAG_PSH | FLAG_ACK, smb2_tree_connect_response(2)),
+        (True, FLAG_PSH | FLAG_ACK, smb2_create_request(3)),
+        (False, FLAG_PSH | FLAG_ACK, smb2_create_response(3)),
+        (True, FLAG_PSH | FLAG_ACK, smb2_write_request(4)),
+        (False, FLAG_PSH | FLAG_ACK, smb2_write_response(4)),
+        (True, FLAG_PSH | FLAG_ACK, smb2_read_request(5)),
+        (False, FLAG_PSH | FLAG_ACK, smb2_read_response(5)),
+        (True, FLAG_PSH | FLAG_ACK, smb2_close_request(6)),
+        (False, FLAG_PSH | FLAG_ACK, smb2_close_response(6)),
+    ]
+    return session_frames(40502, 1000, 5000, exchanges, server_port=445)
 
 
 def main(argv: list[str]) -> int:

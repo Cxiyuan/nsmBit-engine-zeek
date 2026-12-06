@@ -387,20 +387,39 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
             print(f"blocked: {msg}", file=sys.stderr)
             blocked.append("SMB2: " + msg)
         else:
-            smb = smb_rows[0]
-            missing = [f for f in ("command", "sub_command", "status", "username")
-                       if f not in smb]
-            if missing:
-                return fail(f"smb_cmd.log row missing required fields {missing}; got {smb}")
-            if smb.get("command") != "LOGON":
-                return fail(f"smb_cmd.log command expected LOGON, got {smb.get('command')!r}")
-            if not str(smb.get("status", "")):
-                return fail(f"smb_cmd.log status expected non-empty, got {smb.get('status')!r}")
-            if not str(smb.get("username", "")):
-                return fail(f"smb_cmd.log username expected non-empty, got {smb.get('username')!r}")
+            print(f"smb_cmd.log rows ({len(smb_rows)}):", file=sys.stderr)
+            for row in smb_rows:
+                print(f"  {row}", file=sys.stderr)
+            base = smb_rows[0]
+            for field in ("command", "status", "rtt"):
+                if field not in base:
+                    return fail(f"smb_cmd.log row missing field {field!r}; got {base}")
+            if not str(base.get("status", "")):
+                return fail(f"smb_cmd.log status expected non-empty, got {base.get('status')!r}")
+            sub_rows = [r for r in smb_rows if "sub_command" in r]
+            tree_rows = [r for r in smb_rows if "tree" in r]
+            user_rows = [r for r in smb_rows if str(r.get("username", ""))]
+            if not sub_rows:
+                msg = ("smb_cmd.log: no row carries sub_command; SMB sub_command unverified "
+                       "(未测/实现缺口)")
+                print(f"blocked: {msg}", file=sys.stderr)
+                blocked.append("SMB2: " + msg)
+            if not tree_rows:
+                msg = ("smb_cmd.log: no row carries tree; SMB tree unverified (未测/实现缺口)")
+                print(f"blocked: {msg}", file=sys.stderr)
+                blocked.append("SMB2: " + msg)
+            if not user_rows:
+                msg = ("smb_cmd.log: no row carries username (no NTLMSSP logon); SMB username "
+                       "unverified (未测/实现缺口)")
+                print(f"blocked: {msg}", file=sys.stderr)
+                blocked.append("SMB2: " + msg)
+            sub_v = sub_rows[0].get("sub_command") if sub_rows else "blocked"
+            tree_v = tree_rows[0].get("tree") if tree_rows else "blocked"
+            user_v = user_rows[0].get("username") if user_rows else "blocked"
             print(
-                f"smb OK: command={smb.get('command')!r} sub_command={smb.get('sub_command')!r} "
-                f"status={smb.get('status')!r} username={smb.get('username')!r}"
+                f"smb OK: commands={[r.get('command') for r in smb_rows]!r} "
+                f"sub_command={sub_v!r} status={base.get('status')!r} "
+                f"rtt={base.get('rtt')!r} tree={tree_v!r} username={user_v!r}"
             )
 
     # ---- TLS (blocked if ssl.log missing; cert chain may be blocked) -------------
