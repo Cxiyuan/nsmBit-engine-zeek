@@ -391,10 +391,48 @@ def smb2_session_setup_request(message_id: int = 1, security: bytes = b"") -> by
     return smb2_transport(smb2_header(1, message_id) + body)
 
 
-def smb2_session_setup_response(message_id: int = 1, session_id: int = 1) -> bytes:
+def smb2_session_setup_response(message_id: int = 1, session_id: int = 1,
+                                status: int = 0) -> bytes:
     body = (struct.pack("<H", 9) + struct.pack("<H", 0)
             + struct.pack("<H", 0) + struct.pack("<H", 0))
-    return smb2_transport(smb2_header(1, message_id, session_id=session_id, flags=1) + body)
+    return smb2_transport(smb2_header(1, message_id, session_id=session_id,
+                                      flags=1, status=status) + body)
+
+
+NTLMSSP_FLAGS = 0xE2088297
+
+
+def ntlmssp_type1() -> bytes:
+    return (b"NTLMSSP\x00" + struct.pack("<I", 1) + struct.pack("<I", NTLMSSP_FLAGS)
+            + struct.pack("<HHI", 0, 0, 0) + struct.pack("<HHI", 0, 0, 0))
+
+
+def ntlmssp_type2(challenge: bytes = b"12345678") -> bytes:
+    return (b"NTLMSSP\x00" + struct.pack("<I", 2)
+            + struct.pack("<HHI", 0, 0, 0)  # target name fields
+            + struct.pack("<I", NTLMSSP_FLAGS)
+            + challenge + b"\x00" * 8
+            + struct.pack("<HHI", 0, 0, 0))  # target info fields
+
+
+def ntlmssp_type3(user: str = "user", domain: str = "", workstation: str = "") -> bytes:
+    user_b = user.encode()
+    domain_b = domain.encode()
+    workstation_b = workstation.encode()
+    base = 64  # fixed Type3 fields before the payload
+    domain_off = base
+    user_off = base + len(domain_b)
+    ws_off = base + len(domain_b) + len(user_b)
+    payload = domain_b + user_b + workstation_b
+    fixed = (b"NTLMSSP\x00" + struct.pack("<I", 3)
+             + struct.pack("<HHI", 0, 0, 0)  # LM response
+             + struct.pack("<HHI", 0, 0, 0)  # NT response
+             + struct.pack("<HHI", len(domain_b), len(domain_b), domain_off)
+             + struct.pack("<HHI", len(user_b), len(user_b), user_off)
+             + struct.pack("<HHI", len(workstation_b), len(workstation_b), ws_off)
+             + struct.pack("<HHI", 0, 0, 0)  # session key
+             + struct.pack("<I", NTLMSSP_FLAGS))
+    return fixed + payload
 
 
 def smb2_tree_connect_request(message_id: int = 2, session_id: int = 1,
@@ -622,21 +660,27 @@ def generate_all(out_dir: str) -> dict[str, int]:
 
 
 def smb2_logon_frames() -> list[bytes]:
+    more_processing = 0xC0000016
     exchanges = [
         (True, FLAG_PSH | FLAG_ACK, smb2_negotiate_request(0)),
         (False, FLAG_PSH | FLAG_ACK, smb2_negotiate_response(0)),
-        (True, FLAG_PSH | FLAG_ACK, smb2_session_setup_request(1)),
-        (False, FLAG_PSH | FLAG_ACK, smb2_session_setup_response(1)),
-        (True, FLAG_PSH | FLAG_ACK, smb2_tree_connect_request(2)),
-        (False, FLAG_PSH | FLAG_ACK, smb2_tree_connect_response(2)),
-        (True, FLAG_PSH | FLAG_ACK, smb2_create_request(3)),
-        (False, FLAG_PSH | FLAG_ACK, smb2_create_response(3)),
-        (True, FLAG_PSH | FLAG_ACK, smb2_write_request(4)),
-        (False, FLAG_PSH | FLAG_ACK, smb2_write_response(4)),
-        (True, FLAG_PSH | FLAG_ACK, smb2_read_request(5)),
-        (False, FLAG_PSH | FLAG_ACK, smb2_read_response(5)),
-        (True, FLAG_PSH | FLAG_ACK, smb2_close_request(6)),
-        (False, FLAG_PSH | FLAG_ACK, smb2_close_response(6)),
+        # NTLMSSP Type1 -> Type2 challenge -> Type3 authenticate.
+        (True, FLAG_PSH | FLAG_ACK, smb2_session_setup_request(1, ntlmssp_type1())),
+        (False, FLAG_PSH | FLAG_ACK,
+         smb2_session_setup_response(1, session_id=0, status=more_processing)),
+        (True, FLAG_PSH | FLAG_ACK, smb2_session_setup_request(2, ntlmssp_type3("user"))),
+        (False, FLAG_PSH | FLAG_ACK, smb2_session_setup_response(2, session_id=1)),
+        (True, FLAG_PSH | FLAG_ACK,
+         smb2_tree_connect_request(3, path="\\\\192.0.2.20\\share")),
+        (False, FLAG_PSH | FLAG_ACK, smb2_tree_connect_response(3)),
+        (True, FLAG_PSH | FLAG_ACK, smb2_create_request(4)),
+        (False, FLAG_PSH | FLAG_ACK, smb2_create_response(4)),
+        (True, FLAG_PSH | FLAG_ACK, smb2_write_request(5)),
+        (False, FLAG_PSH | FLAG_ACK, smb2_write_response(5)),
+        (True, FLAG_PSH | FLAG_ACK, smb2_read_request(6)),
+        (False, FLAG_PSH | FLAG_ACK, smb2_read_response(6)),
+        (True, FLAG_PSH | FLAG_ACK, smb2_close_request(7)),
+        (False, FLAG_PSH | FLAG_ACK, smb2_close_response(7)),
     ]
     return session_frames(40502, 1000, 5000, exchanges, server_port=445)
 
