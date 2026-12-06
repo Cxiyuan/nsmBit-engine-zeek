@@ -90,7 +90,9 @@ def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, fl
     )
 
     ethernet_len = len(ethernet_header)
-    total_length = 20 + len(tcp_header) + len(payload) + ethernet_len
+    # IP total length includes IP header + TCP header + TCP payload only;
+    # the Ethernet header (including VLAN tag) is not part of the IP header.
+    total_length = 20 + len(tcp_header) + len(payload)
     ip_header = struct.pack(
         "!BBHHHBBH4s4s",
         0x45, 0, total_length, ident, 0x4000, 64, 6, 0, src_ip, dst_ip,
