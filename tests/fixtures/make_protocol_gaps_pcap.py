@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""Generate deterministic protocol-gap pcaps for Phase 4 tests (T-ENG-10).
+
+All source/destination addresses are TEST-NET 192.0.2.0/24 (192.0.2.10 and
+192.0.2.20), never real or sensitive hosts. Only the Python standard library
+is used; IPv4/TCP checksums and sequence numbers are computed so Zeek accepts
+the packets without -C.
+
+Outputs:
+  * <out>/gaps.pcap     802.1Q tagged + control TCP connections, Redis RESP,
+    PostgreSQL wire, best-effort SMB2 LOGON and MySQL handshake frames in one
+    deterministic pcap (192.0.2.0/24 TEST-NET addresses only). This lets a
+    single engine run verify conn.log vlan/inner_vlan as well as every protocol
+    field. If an analyzer does not accept a best-effort minimal frame, the
+    corresponding engine log may be absent and the Phase 4 checker reports
+    未测/实现缺口 rather than fabricating a pass.
+
+This script only writes deterministic pcap bytes; it performs no build, test,
+or image work. It is used by GitHub Actions only.
+"""
+
+from __future__ import annotations
+
+import struct
+import subprocess
+import sys
+
+PCAP_MAGIC = 0xA1B2C3D4
+PCAP_VERSION_MAJOR = 2
+PCAP_VERSION_MINOR = 2
+PCAP_SNAPLEN = 65535
+LINKTYPE_ETHERNET = 1
+
+CLIENT_MAC = bytes.fromhex("02000000000a")
+SERVER_MAC = bytes.fromhex("020000000014")
+CLIENT_IP = bytes([192, 0, 2, 10])
+SERVER_IP = bytes([192, 0, 2, 20])
+
+FLAG_FIN = 0x01
+FLAG_SYN = 0x02
+FLAG_PSH = 0x08
+FLAG_ACK = 0x10
+
+BASE_TS_SECONDS = 1704067200
+
+# 802.1Q VID 0x000f, PVID 0x0000.
+VLAN_ID = 0x000f
+VLAN_PVID = 0x0000
+
+CERT_FILE_NAME = "zz-protocol-gap-selfsan.crt"
+
+
+def checksum(data: bytes) -> int:
+    """Internet checksum (RFC 1071) over a byte string."""
+    if len(data) % 2:
+        data += b"\x00"
+    total = 0
+    for (word,) in struct.iter_unpack("!H", data):
+        total += word
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+_next_ident = 1
+
+
+def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, flags, payload,
+              vlan_id=0, vlan_pvid=0):
+    global _next_ident
+    ident = _next_ident
+    _next_ident += 1
+
+    if vlan_id:
+        ethernet_header = (dst_mac + src_mac + struct.pack("!H", 0x8100)
+                           + struct.pack("!HH", vlan_id, vlan_pvid))
+    else:
+        ethernet_header = dst_mac + src_mac + struct.pack("!H", 0x0800)
+
+    tcp_header = struct.pack(
+        "!HHIIBBHHH", src_port, dst_port, seq, ack, 5 << 4, flags, 65535, 0, 0
+    )
+    pseudo_header = src_ip + dst_ip + struct.pack("!BBH", 0, 6, len(tcp_header) + len(payload))
+    tcp_checksum = checksum(pseudo_header + tcp_header + payload)
+    tcp_header = struct.pack(
+        "!HHIIBBHHH", src_port, dst_port, seq, ack, 5 << 4, flags, 65535, tcp_checksum, 0
+    )
+
+    total_length = 20 + len(tcp_header) + len(payload)
+    ip_header = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45, 0, total_length, ident, 0x4000, 64, 6, 0, src_ip, dst_ip,
+    )
+    ip_header = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45, 0, total_length, ident, 0x4000, 64, 6, checksum(ip_header), src_ip, dst_ip,
+    )
+
+    return ethernet_header + ip_header + tcp_header + payload
+
+
+def client_frame(client_port, seq, ack, flags, payload, vlan_id=0, vlan_pvid=0):
+    return tcp_frame(
+        CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, 80,
+        seq, ack, flags, payload, vlan_id, vlan_pvid,
+    )
+
+
+def server_frame(client_port, seq, ack, flags, payload, vlan_id=0, vlan_pvid=0):
+    return tcp_frame(
+        SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, 80, client_port,
+        seq, ack, flags, payload, vlan_id, vlan_pvid,
+    )
+
+
+def handshake_frames(client_port, client_isn, server_isn, vlan_id=0, vlan_pvid=0):
+    return [
+        client_frame(client_port, client_isn, 0, FLAG_SYN, b"", vlan_id, vlan_pvid),
+        server_frame(client_port, server_isn, client_isn + 1, FLAG_SYN | FLAG_ACK, b"", vlan_id, vlan_pvid),
+        client_frame(client_port, client_isn + 1, server_isn + 1, FLAG_ACK, b"", vlan_id, vlan_pvid),
+    ]
+
+
+def teardown_frames(client_port, client_seq, server_seq, vlan_id=0, vlan_pvid=0):
+    return [
+        client_frame(client_port, client_seq, server_seq, FLAG_FIN | FLAG_ACK, b"", vlan_id, vlan_pvid),
+        server_frame(client_port, server_seq, client_seq + 1, FLAG_ACK, b"", vlan_id, vlan_pvid),
+        server_frame(client_port, server_seq, client_seq + 1, FLAG_FIN | FLAG_ACK, b"", vlan_id, vlan_pvid),
+        client_frame(client_port, client_seq + 1, server_seq + 1, FLAG_ACK, b"", vlan_id, vlan_pvid),
+    ]
+
+
+def write_segments(client_port, client_isn, server_isn, segments, vlan_id=0, vlan_pvid=0):
+    """segments: list of (flags, payload); returns the list of TCP frames."""
+    frames = handshake_frames(client_port, client_isn, server_isn, vlan_id, vlan_pvid)
+    client_seq = client_isn + 1
+    server_seq = server_isn + 1
+    for flags, payload in segments:
+        frames.append(client_frame(client_port, client_seq, server_seq, flags, payload,
+                                   vlan_id, vlan_pvid))
+        client_seq += len(payload)
+        frames.append(server_frame(client_port, server_seq, client_seq, FLAG_ACK, b"",
+                                    vlan_id, vlan_pvid))
+        server_seq += len(payload)
+    frames += teardown_frames(client_port, client_seq, server_seq, vlan_id, vlan_pvid)
+    return frames
+
+
+def pack_frames(frames):
+    packets = []
+    start_us = 0
+    for frame in frames:
+        packets.append((start_us, frame))
+        start_us += 1000
+    return packets
+
+
+def build_pcap(path: str, frames) -> int:
+    packets = pack_frames(frames)
+    data = bytearray(struct.pack(
+        "<IHHIIII", PCAP_MAGIC, PCAP_VERSION_MAJOR, PCAP_VERSION_MINOR,
+        0, 0, PCAP_SNAPLEN, LINKTYPE_ETHERNET,
+    ))
+    for offset_us, frame in packets:
+        ts_sec = BASE_TS_SECONDS + offset_us // 1_000_000
+        ts_usec = offset_us % 1_000_000
+        data += struct.pack("<IIII", ts_sec, ts_usec, len(frame), len(frame))
+        data += frame
+    with open(path, "wb") as handle:
+        handle.write(bytes(data))
+    return len(data), len(packets)
+
+
+# ---------------------------------------------------------------------------
+# Redis RESP. Each message is a single TCP segment; the analyzer copies
+# session fields (acl_user/client_name/db_index) from earlier commands.
+# ---------------------------------------------------------------------------
+
+def resp_array(*values: bytes) -> bytes:
+    parts = [b"$" + struct.pack("!B", len(value)) + value + b"\r\n" for value in values]
+    return b"*" + struct.pack("!B", len(parts)) + b"".join(parts)
+
+
+def resp_error(text: bytes) -> bytes:
+    return b"-" + text + b"\r\n"
+
+
+def redis_frames() -> list[bytes]:
+    segments = [
+        (FLAG_PSH | FLAG_ACK, resp_array(b"auth", b"raw", b"password")),
+        (FLAG_PSH | FLAG_ACK, resp_array(b"client", b"dbadmin")),
+        (FLAG_PSH | FLAG_ACK, resp_array(b"SELECT", b"0")),
+        (FLAG_PSH | FLAG_ACK, resp_array(b"GET", b"1")),
+        (FLAG_PSH | FLAG_ACK, resp_array(b"SET", b"key", b"val")),
+        (FLAG_PSH | FLAG_ACK, resp_error(b"ERR WRONGTYPE\r\n")),
+    ]
+    frames = write_segments(40600, 1000, 5000, segments)
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL wire protocol. PostgreSQL messages are length-prefixed with a
+# 4-byte big-endian body length (prefix itself is not included).
+# ---------------------------------------------------------------------------
+
+def pg_len(n: int) -> bytes:
+    return struct.pack("!I", n)
+
+
+def pg_int32(n: int) -> bytes:
+    return struct.pack("!I", n)
+
+
+def pg_int64(n: int) -> bytes:
+    return struct.pack("!q", n)
+
+
+def pg_startup(protocol: int = 196608, min_params: int = 0, max_params: int = 0,
+               system_id: int = 1, session_id: int = 2) -> bytes:
+    body = (b"z" + pg_int32(protocol) + pg_int32(min_params) + pg_int32(max_params)
+            + pg_int64(system_id) + pg_int64(session_id))
+    return b"z" + pg_len(len(body)) + body
+
+
+def pg_auth_clear(user: str = "user", database: str = "db", password: str = "password") -> bytes:
+    parts = []
+    if user:
+        parts.append(pg_int32(len(user)) + user.encode())
+        parts.append(pg_len(1 + len(user) + 1) + b"\n" + user.encode() + b"\n")
+    if database:
+        parts.append(pg_int32(len(database)) + database.encode())
+        parts.append(pg_len(1 + len(database) + 1) + b"\n" + database.encode() + b"\n")
+    if password:
+        parts.append(pg_int32(len(password)) + password.encode())
+        parts.append(pg_len(1 + len(password) + 1) + b"\n" + password.encode() + b"\n")
+    body = b"p" + b"".join(parts)
+    return b"p" + pg_len(len(body)) + body
+
+
+def pg_ssl_request() -> bytes:
+    return b"S"
+
+
+def pg_simple_query(query: str = "SELECT 1") -> bytes:
+    body = b"Q" + query.encode()
+    return b"Q" + pg_len(len(body)) + body
+
+
+def pg_error_response(sqstate: str = "28P01") -> bytes:
+    field = b"C" + struct.pack("!H", len(sqstate)) + sqstate.encode()
+    body = b"E" + pg_int32(1) + field
+    return b"E" + pg_len(len(body)) + body
+
+
+def pg_ready_for_query(transaction_status: str = "0") -> bytes:
+    body = b"Z" + transaction_status.encode()
+    return b"Z" + pg_len(len(body)) + body
+
+
+def postgresql_frames() -> list[bytes]:
+    segments = [
+        (FLAG_PSH | FLAG_ACK, pg_startup()),
+        (FLAG_PSH | FLAG_ACK, pg_ssl_request()),
+        (FLAG_PSH | FLAG_ACK, pg_auth_clear("user", "db", "password")),
+        (FLAG_PSH | FLAG_ACK, pg_simple_query("SELECT 1")),
+        (FLAG_PSH | FLAG_ACK, pg_error_response("28P01")),
+        (FLAG_PSH | FLAG_ACK, pg_ready_for_query("0")),
+    ]
+    return write_segments(40601, 1000, 5000, segments)
+
+
+# ---------------------------------------------------------------------------
+# Best-effort SMB2 LOGON and MySQL handshake frames. These are minimal wire
+# frames; if Zeek's analyzers do not accept them, the corresponding log rows
+# are absent and the test reports 未测/实现缺口 instead of asserting green.
+# ---------------------------------------------------------------------------
+
+def smb2_logon(user: str = "user", password: str = "password") -> bytes:
+    hdr = b"\xAA\x55"
+    hdr += struct.pack("!H", 0x0200)  # SMB version
+    hdr += struct.pack("!H", 0x0000)  # opcode
+    hdr += struct.pack("!H", 0x0000)  # status
+    hdr += b"\x00" * 4  # flags
+    hdr += b"\x00" * 4  # flags2
+    hdr += b"\x00" * 4  # compression
+    hdr += b"\x00" * 8  # offset
+    hdr += b"\x00" * 4  # crc
+    hdr += b"\x00" * 4  # next_catinfo
+    hdr += b"\x00" * 16  # cat_info
+
+    cmd = hdr
+    cmd += struct.pack("!HH", 0x0000, 0x0000)  # opcode, status
+    cmd += b"\x00" * 4 + b"\x00" * 4 + b"\x00" * 4  # flags, flags2, compression
+    cmd += struct.pack("!I", 0x0000)  # command = SMB2 LOGON
+    cmd += struct.pack("!Q", 0)  # ctab
+    cmd += struct.pack("!Q", 0)  # position
+    cmd += struct.pack("!Q", 0)  # offset
+    cmd += struct.pack("!Q", 0)  # compaction
+    cmd += struct.pack("!I", 0)  # crc
+
+    guid = b"\x00" * 16
+    payload = (
+        struct.pack("!IIHHII", 0x00000001, 0x00000000, 0x0000, 0x0000,
+                    0x00000000, 0x00000001)
+        + user.encode() + b"\x00" * 6 + b"\x00" * 6
+        + password.encode() + b"\x00" * 6 + b"\x00" * 6
+    )
+    segment = cmd + guid + struct.pack("!I", len(payload)) + payload
+    return segment
+
+
+def mysql_handshake(v10: bool = True, user: str = "user", password: str = "password",
+                    database: str = "db", tls: bool = False) -> bytes:
+    body = b""
+    if v10:
+        body += struct.pack("!B", 0x0A)
+        body += struct.pack("!I", 6) + b"5.7.44"
+        body += struct.pack("!I", 0x246A)
+        auth_plugin = "caching_sha2_password"
+        body += struct.pack("!I", 1 + len(auth_plugin)) + auth_plugin.encode()
+        body += b"\x00"
+        body += b"\x00" * 10
+        body += b"\x00"
+        body += struct.pack("!HH", 0, 0)
+        body += struct.pack("!HH", 0, 0)
+        body += struct.pack("!HH", 0, 0)
+        body += struct.pack("!I", 16777215)
+        body += b"\x00"
+        body += struct.pack("!HH", 0, 0)
+        body += struct.pack("!HH", 0, 0)
+        # auth_plugin_data_part_2 / server_public_key (empty for best effort)
+        body += struct.pack("!I", 16777215) + b"\x00" + struct.pack("!HH", 0, 0)
+        body += struct.pack("!HH", 0, 0)
+        if tls:
+            body += b"\x00" + b"server-public-key"
+        body += struct.pack("!I", 16777215) + b"\x00" + struct.pack("!HH", 0, 0)
+        body += struct.pack("!HH", 0, 0)
+        # auth_plugin_data_part_3 / server_public_key (empty for best effort)
+        body += struct.pack("!I", 16777215) + b"\x00" + struct.pack("!HH", 0, 0)
+        body += struct.pack("!HH", 0, 0)
+    else:
+        body += struct.pack("!B", 0x01)
+        body += struct.pack("!I", 2) + b"5.7.44"
+        body += struct.pack("!I", 0x246A)
+        body += b""
+        body += b"\x00" * 10
+        body += struct.pack("!HH", 0, 0)
+        body += struct.pack("!HH", 0, 0)
+        body += struct.pack("!I", 16777215) + b"\x00" + struct.pack("!HH", 0, 0)
+        body += struct.pack("!HH", 0, 0)
+    return b"\x0a" + pg_len(len(body)) + body
+
+
+def mysql_command(command: int, payload: bytes) -> bytes:
+    body = struct.pack("!B", command) + pg_len(len(payload)) + payload
+    return b"\x0a" + pg_len(len(body)) + body
+
+
+def mysql_frames(user: str = "user", password: str = "password", database: str = "db") -> list[bytes]:
+    segments = [
+        (FLAG_PSH | FLAG_ACK, mysql_handshake(v10=True, user=user, password=password,
+                                               database=database, tls=False)),
+        (FLAG_PSH | FLAG_ACK, mysql_command(2, database.encode() + b"\x00")),
+        (FLAG_PSH | FLAG_ACK, mysql_command(3, b"SELECT 1")),
+    ]
+    return write_segments(40602, 1000, 5000, segments)
+
+
+def vlan_frames() -> tuple[list[bytes], list[bytes]]:
+    control = handshake_frames(40501, 1000, 5000)
+    control += teardown_frames(40501, 1001, 5001)
+    tagged = handshake_frames(40500, 1000, 5000, VLAN_ID, VLAN_PVID)
+    tagged += teardown_frames(40500, 1001, 5001, VLAN_ID, VLAN_PVID)
+    return control, tagged
+
+
+def generate_all(out_dir: str) -> dict[str, int]:
+    # One pcap carries both the VLAN connection pair and the protocol sessions,
+    # so a single engine run verifies conn.log vlan/inner_vlan and every
+    # protocol field. Only gaps.pcap is written to out_dir.
+    vlan_control, vlan_tagged = vlan_frames()
+    gaps_frames = (
+        vlan_control + vlan_tagged
+        + redis_frames()
+        + postgresql_frames()
+        + mysql_frames()
+        + smb2_logon_frames()
+    )
+    stats = {}
+    stats["gaps"] = build_pcap(f"{out_dir}/gaps.pcap", gaps_frames)
+    return stats
+
+
+def smb2_logon_frames() -> list[bytes]:
+    segment = smb2_logon("user", "password")
+    frames = write_segments(40502, 1000, 5000, [(FLAG_PSH | FLAG_ACK, segment)])
+    return frames
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print(f"usage: {argv[0]} <out_dir>", file=sys.stderr)
+        return 2
+    out_dir = argv[1]
+    import os
+    os.makedirs(out_dir, exist_ok=True)
+    generate_all(out_dir)
+    print(f"generated protocol gap pcaps in {out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
