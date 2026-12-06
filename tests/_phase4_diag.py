@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Diagnostic helper: inspect 802.1Q frames in a generated pcap.
+"""Diagnostic helper: inspect 802.1Q/QinQ frames in a generated pcap.
 
 Used by ci.sh in the Phase 4 protocol-gap coverage section only. It prints
-the raw bytes of VLAN-tagged Ethernet frames so the missing 802.1Q connection
-can be inspected instead of silently passed. This only inspects the test
-fixture pcap, never the application or its logs.
+the raw bytes of VLAN-tagged Ethernet frames so a missing or malformed
+single-tag/QinQ connection can be inspected instead of silently passed. This
+only inspects the test fixture pcap, never the application or its logs.
 """
 
 from __future__ import annotations
 
 import struct
 import sys
+
+# TPIDs forwarded to the stock VLAN analyzer (Ethernet -> VLAN for the outer
+# tag, VLAN -> VLAN for an inner 0x8100 tag).
+VLAN_TPIDS = {"8100", "88a8", "9100"}
 
 
 def find_vlan_frames(pcap_path: str) -> int:
@@ -29,17 +33,27 @@ def find_vlan_frames(pcap_path: str) -> int:
         frame_start = off + 16
         frame = data[frame_start:frame_start + min(caplen, origlen)]
         off = frame_start + min(caplen, origlen)
-        if len(frame) >= 18 and frame[12:14].hex() == "8100":
-            tci = struct.unpack("!H", frame[14:16])[0]
-            inner_ethertype = struct.unpack("!H", frame[16:18])[0]
-            print(
-                f"diagnostic VLAN frame offset={frame_start} len={len(frame)} "
-                f"tpid=0x8100 tci=0x{tci:04x} (vid={tci & 0x0FFF}) "
-                f"inner_ethertype=0x{inner_ethertype:04x} hex={frame.hex()}"
-            )
-            found += 1
-            if found >= 2:
-                break
+        if len(frame) < 18 or frame[12:14].hex() not in VLAN_TPIDS:
+            continue
+        outer_tci = struct.unpack("!H", frame[14:16])[0]
+        next_ethertype = struct.unpack("!H", frame[16:18])[0]
+        detail = (f"outer_tpid=0x{frame[12:14].hex()} "
+                  f"outer_tci=0x{outer_tci:04x} (vid={outer_tci & 0x0FFF})")
+        if next_ethertype == 0x8100 and len(frame) >= 22:
+            inner_tci = struct.unpack("!H", frame[18:20])[0]
+            innermost = struct.unpack("!H", frame[20:22])[0]
+            detail += (f" inner_tpid=0x8100 inner_tci=0x{inner_tci:04x} "
+                       f"(inner_vid={inner_tci & 0x0FFF}) "
+                       f"innermost_ethertype=0x{innermost:04x}")
+        else:
+            detail += f" inner_ethertype=0x{next_ethertype:04x}"
+        print(
+            f"diagnostic VLAN frame offset={frame_start} len={len(frame)} "
+            f"{detail} hex={frame.hex()}"
+        )
+        found += 1
+        if found >= 3:
+            break
     if found == 0:
         print("diagnostic: no 802.1Q frame found in pcap")
     return found

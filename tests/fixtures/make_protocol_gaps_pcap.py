@@ -7,13 +7,15 @@ is used; IPv4/TCP checksums and sequence numbers are computed so Zeek accepts
 the packets without -C.
 
 Outputs:
-  * <out>/protocol-gaps.pcap  802.1Q tagged + control TCP connections, Redis
-    RESP, PostgreSQL wire, MySQL handshake and TLS frames in one deterministic
-    pcap (192.0.2.0/24 TEST-NET addresses only). This lets a single engine run
-    verify conn.log vlan/inner_vlan and the DB/TLS protocol fields. SMB is NOT
-    generated here: SMB1/SMB2 coverage uses the upstream Zeek btest traces
-    committed under tests/fixtures/ (see zeek-btest-smb-traces.md), because
-    hand-built SMB/NTLM frames did not reliably reach the stock analyzers.
+  * <out>/protocol-gaps.pcap  802.1Q single-tag, no-VLAN control, and QinQ
+    double-tag TCP connections, plus Redis RESP, PostgreSQL wire (cleartext,
+    SSLRequest, and multi-step SCRAM auth), MySQL handshake and TLS frames in
+    one deterministic pcap (192.0.2.0/24 TEST-NET addresses only). This lets a
+    single engine run verify conn.log vlan/inner_vlan and the DB/TLS protocol
+    fields. SMB is NOT generated here: SMB1/SMB2 coverage uses the upstream
+    Zeek btest traces committed under tests/fixtures/ (see
+    zeek-btest-smb-traces.md), because hand-built SMB/NTLM frames did not
+    reliably reach the stock analyzers.
 
 This script only writes deterministic pcap bytes; it performs no build, test,
 or image work. It is used by GitHub Actions only.
@@ -48,6 +50,16 @@ BASE_TS_SECONDS = 1704067200
 VLAN_ID = 0x000f
 VLAN_PVID = 0x0000
 
+# QinQ double tag: 802.1ad outer S-TAG (TPID 0x88A8) plus an inner 802.1Q
+# C-TAG (TPID 0x8100). Zeek's stock VLAN analyzer registers both 0x88A8
+# (Ethernet -> VLAN) and 0x8100 (VLAN -> VLAN), so the inner tag is parsed as
+# Conn::Info.inner_vlan. Use distinct, non-zero VIDs so a missing or swapped
+# field cannot pass as "present".
+QINQ_OUTER_TPID = 0x88A8
+QINQ_INNER_TPID = 0x8100
+QINQ_OUTER_VID = 100
+QINQ_INNER_VID = 200
+
 CERT_FILE_NAME = "zz-protocol-gap-selfsan.crt"
 
 
@@ -67,24 +79,35 @@ _next_ident = 1
 
 
 def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, flags, payload,
-              vlan_id=0, vlan_pvid=0):
+              vlan_id=0, vlan_pvid=0, inner_vlan_id=0):
     global _next_ident
     ident = _next_ident
     _next_ident += 1
 
-    if vlan_id:
+    def vlan_tci(vid):
+        # 802.1Q TCI = (pcp << 13) | (dei << 12) | (vid & 0x0FFF); pcp/dei are
+        # 0 here, so VID 0x000f yields TCI 0x000F.
+        return ((0 & 0x7) << 13) | ((0 & 0x1) << 12) | (vid & 0x0FFF)
+
+    if vlan_id and inner_vlan_id:
+        # QinQ double tag, 22-byte Ethernet header:
+        #   dst(6) + src(6) + outer TPID(0x88A8) + outer TCI
+        #   + inner TPID(0x8100) + inner TCI + inner EtherType(0x0800)
+        # The innermost EtherType must be 0x0800 or Zeek's parser desyncs.
+        ethernet_header = (dst_mac + src_mac
+                           + struct.pack("!H", QINQ_OUTER_TPID)
+                           + struct.pack("!H", vlan_tci(vlan_id))
+                           + struct.pack("!H", QINQ_INNER_TPID)
+                           + struct.pack("!H", vlan_tci(inner_vlan_id))
+                           + struct.pack("!H", 0x0800))
+    elif vlan_id:
         # Standard single-tag 802.1Q Ethernet header, 18 bytes:
         #   dst(6) + src(6) + TPID(2, 0x8100) + TCI(2) + inner EtherType(2, 0x0800)
-        # TCI = (pcp << 13) | (dei << 12) | (vid & 0x0FFF); pcp/dei are 0 here,
-        # so VID 0x000f yields TCI 0x000F. The inner EtherType is required or
-        # Zeek's parser desyncs and drops the connection.
-        pc = 0
-        dei = 0
-        vid = vlan_id & 0x0FFF
-        tci = ((pc & 0x7) << 13) | ((dei & 0x1) << 12) | vid
+        # The inner EtherType is required or Zeek's parser desyncs and drops
+        # the connection.
         ethernet_header = (dst_mac + src_mac
                            + struct.pack("!H", 0x8100)
-                           + struct.pack("!H", tci)
+                           + struct.pack("!H", vlan_tci(vlan_id))
                            + struct.pack("!H", 0x0800))
     else:
         ethernet_header = dst_mac + src_mac + struct.pack("!H", 0x0800)
@@ -115,48 +138,49 @@ def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, fl
 
 
 def client_frame(client_port, seq, ack, flags, payload, vlan_id=0, vlan_pvid=0,
-                 server_port=80):
+                 server_port=80, inner_vlan_id=0):
     return tcp_frame(
         CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, server_port,
-        seq, ack, flags, payload, vlan_id, vlan_pvid,
+        seq, ack, flags, payload, vlan_id, vlan_pvid, inner_vlan_id,
     )
 
 
 def server_frame(client_port, seq, ack, flags, payload, vlan_id=0, vlan_pvid=0,
-                 server_port=80):
+                 server_port=80, inner_vlan_id=0):
     return tcp_frame(
         SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, server_port, client_port,
-        seq, ack, flags, payload, vlan_id, vlan_pvid,
+        seq, ack, flags, payload, vlan_id, vlan_pvid, inner_vlan_id,
     )
 
 
 def handshake_frames(client_port, client_isn, server_isn, vlan_id=0, vlan_pvid=0,
-                     server_port=80):
+                     server_port=80, inner_vlan_id=0):
     return [
-        client_frame(client_port, client_isn, 0, FLAG_SYN, b"", vlan_id, vlan_pvid, server_port),
+        client_frame(client_port, client_isn, 0, FLAG_SYN, b"", vlan_id, vlan_pvid,
+                     server_port, inner_vlan_id),
         server_frame(client_port, server_isn, client_isn + 1, FLAG_SYN | FLAG_ACK, b"",
-                     vlan_id, vlan_pvid, server_port),
+                     vlan_id, vlan_pvid, server_port, inner_vlan_id),
         client_frame(client_port, client_isn + 1, server_isn + 1, FLAG_ACK, b"",
-                     vlan_id, vlan_pvid, server_port),
+                     vlan_id, vlan_pvid, server_port, inner_vlan_id),
     ]
 
 
 def teardown_frames(client_port, client_seq, server_seq, vlan_id=0, vlan_pvid=0,
-                    server_port=80):
+                    server_port=80, inner_vlan_id=0):
     return [
         client_frame(client_port, client_seq, server_seq, FLAG_FIN | FLAG_ACK, b"",
-                     vlan_id, vlan_pvid, server_port),
+                     vlan_id, vlan_pvid, server_port, inner_vlan_id),
         server_frame(client_port, server_seq, client_seq + 1, FLAG_ACK, b"",
-                     vlan_id, vlan_pvid, server_port),
+                     vlan_id, vlan_pvid, server_port, inner_vlan_id),
         server_frame(client_port, server_seq, client_seq + 1, FLAG_FIN | FLAG_ACK, b"",
-                     vlan_id, vlan_pvid, server_port),
+                     vlan_id, vlan_pvid, server_port, inner_vlan_id),
         client_frame(client_port, client_seq + 1, server_seq + 1, FLAG_ACK, b"",
-                     vlan_id, vlan_pvid, server_port),
+                     vlan_id, vlan_pvid, server_port, inner_vlan_id),
     ]
 
 
 def session_frames(client_port, client_isn, server_isn, exchanges, vlan_id=0, vlan_pvid=0,
-                   server_port=80):
+                   server_port=80, inner_vlan_id=0):
     """Build a bidirectional TCP session.
 
     exchanges: list of (is_client, flags, payload). After every data segment the
@@ -164,33 +188,33 @@ def session_frames(client_port, client_isn, server_isn, exchanges, vlan_id=0, vl
     direction that actually sends bytes, so the TCP stream stays in order.
     """
     frames = handshake_frames(client_port, client_isn, server_isn, vlan_id, vlan_pvid,
-                              server_port)
+                              server_port, inner_vlan_id)
     client_seq = client_isn + 1
     server_seq = server_isn + 1
     for is_client, flags, payload in exchanges:
         if is_client:
             frames.append(client_frame(client_port, client_seq, server_seq, flags, payload,
-                                       vlan_id, vlan_pvid, server_port))
+                                       vlan_id, vlan_pvid, server_port, inner_vlan_id))
             client_seq += len(payload)
             frames.append(server_frame(client_port, server_seq, client_seq, FLAG_ACK, b"",
-                                       vlan_id, vlan_pvid, server_port))
+                                       vlan_id, vlan_pvid, server_port, inner_vlan_id))
         else:
             frames.append(server_frame(client_port, server_seq, client_seq, flags, payload,
-                                       vlan_id, vlan_pvid, server_port))
+                                       vlan_id, vlan_pvid, server_port, inner_vlan_id))
             server_seq += len(payload)
             frames.append(client_frame(client_port, client_seq, server_seq, FLAG_ACK, b"",
-                                       vlan_id, vlan_pvid, server_port))
+                                       vlan_id, vlan_pvid, server_port, inner_vlan_id))
     frames += teardown_frames(client_port, client_seq, server_seq, vlan_id, vlan_pvid,
-                              server_port)
+                              server_port, inner_vlan_id)
     return frames
 
 
 def write_segments(client_port, client_isn, server_isn, segments, vlan_id=0, vlan_pvid=0,
-                   server_port=80):
+                   server_port=80, inner_vlan_id=0):
     """Client-only payload segments with server ACKs (no server payload)."""
     exchanges = [(True, flags, payload) for flags, payload in segments]
     return session_frames(client_port, client_isn, server_isn, exchanges, vlan_id,
-                          vlan_pvid, server_port)
+                          vlan_pvid, server_port, inner_vlan_id)
 
 
 def pack_frames(frames):
@@ -318,6 +342,73 @@ def pg_error_response(sqstate: str = "42601", message: str = "syntax error") -> 
     return pg_typed(b"E", fields)
 
 
+# Multi-step SCRAM-SHA-256 authentication. PostgreSQL raises one backend
+# AuthenticationRequest per step: SASL(10) -> SASLContinue(11) -> SASLFinal(12)
+# -> AuthenticationOk(0). This is the regression fixture for issue #25: the
+# logged auth_method must stay "SASL" (the method), not the last continuation
+# identifier ("SASLFinal"/"SASLContinue").
+SCRAM_CLIENT_NONCE = b"fyko+d2lbbFgONRv9qkxdawL"
+SCRAM_SERVER_NONCE = b"3rfcNHYJY1ZVvWVs7j"
+SCRAM_SALT = b"QSXCR+Q6sek8bf92"
+
+
+def pg_auth_sasl(mechanisms: tuple[bytes, ...] = (b"SCRAM-SHA-256",)) -> bytes:
+    # AuthenticationSASL: int32 10 followed by a NUL-terminated mechanism list
+    # terminated by an extra NUL.
+    payload = struct.pack("!I", 10) + b"".join(m + b"\x00" for m in mechanisms) + b"\x00"
+    return pg_typed(b"R", payload)
+
+
+def pg_auth_sasl_continue(server_first: bytes) -> bytes:
+    return pg_typed(b"R", struct.pack("!I", 11) + server_first)
+
+
+def pg_auth_sasl_final(server_final: bytes) -> bytes:
+    return pg_typed(b"R", struct.pack("!I", 12) + server_final)
+
+
+def pg_sasl_initial_response(mechanism: bytes = b"SCRAM-SHA-256",
+                             client_first: bytes = b"n,,n=user,r=" + SCRAM_CLIENT_NONCE) -> bytes:
+    # PostgreSQL SASLInitialResponse: mechanism name (NUL-terminated) +
+    # int32 initial-response length + initial response data.
+    body = mechanism + b"\x00" + struct.pack("!I", len(client_first)) + client_first
+    return pg_typed(b"p", body)
+
+
+def pg_sasl_response(client_final: bytes) -> bytes:
+    # SASLResponse: the client-final-message is the whole message payload.
+    return pg_typed(b"p", client_final)
+
+
+def pg_scram_frames() -> list[bytes]:
+    """Minimal SCRAM-SHA-256 authentication and a query on connection 40604.
+
+    The analyzer does not validate the SCRAM cryptography; it raises an
+    authentication_request for every non-zero backend R message, so the wire
+    sequence must carry all three steps for the auth_method regression to be
+    observable. A simple query afterwards emits a postgresql.log row carrying
+    the persisted auth context.
+    """
+    combined_nonce = SCRAM_CLIENT_NONCE + SCRAM_SERVER_NONCE
+    server_first = (b"r=" + combined_nonce + b",s=" + SCRAM_SALT + b",i=4096")
+    client_final = b"c=biws,r=" + combined_nonce + b",p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    server_final = b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+    exchanges = [
+        (True, FLAG_PSH | FLAG_ACK, pg_startup_message("user", "db")),
+        (False, FLAG_PSH | FLAG_ACK, pg_auth_sasl()),
+        (True, FLAG_PSH | FLAG_ACK, pg_sasl_initial_response()),
+        (False, FLAG_PSH | FLAG_ACK, pg_auth_sasl_continue(server_first)),
+        (True, FLAG_PSH | FLAG_ACK, pg_sasl_response(client_final)),
+        (False, FLAG_PSH | FLAG_ACK, pg_auth_sasl_final(server_final)),
+        (False, FLAG_PSH | FLAG_ACK, pg_auth_ok()),
+        (False, FLAG_PSH | FLAG_ACK, pg_ready_for_query("I")),
+        (True, FLAG_PSH | FLAG_ACK, pg_simple_query("SELECT 1")),
+        (False, FLAG_PSH | FLAG_ACK, pg_command_complete("SELECT 1")),
+        (False, FLAG_PSH | FLAG_ACK, pg_ready_for_query("I")),
+    ]
+    return session_frames(40604, 1000, 5000, exchanges, server_port=5432)
+
+
 def postgresql_frames() -> list[bytes]:
     # Connection A (40601): startup + cleartext auth + simple queries.
     exchanges = [
@@ -339,6 +430,9 @@ def postgresql_frames() -> list[bytes]:
         (False, FLAG_PSH | FLAG_ACK, pg_ssl_reply()),
     ]
     frames += session_frames(40603, 1000, 5000, ssl_exchanges, server_port=5432)
+    # Connection C (40604): SCRAM-SHA-256 multi-step auth (issue #25
+    # regression). auth_method must remain "SASL", not "SASLFinal".
+    frames += pg_scram_frames()
     return frames
 
 
@@ -508,21 +602,29 @@ def tls_frames(der_cert: bytes) -> list[bytes]:
     return session_frames(40700, 1000, 5000, exchanges, server_port=443)
 
 
-def vlan_frames() -> tuple[list[bytes], list[bytes]]:
+def vlan_frames() -> tuple[list[bytes], list[bytes], list[bytes]]:
     control = handshake_frames(40501, 1000, 5000)
     control += teardown_frames(40501, 1001, 5001)
     tagged = handshake_frames(40500, 1000, 5000, VLAN_ID, VLAN_PVID)
     tagged += teardown_frames(40500, 1001, 5001, VLAN_ID, VLAN_PVID)
-    return control, tagged
+    # QinQ double-tagged connection (40502): outer S-TAG VID 100 and inner
+    # C-TAG VID 200. conn.log must log vlan=100 and inner_vlan=200, proving the
+    # inner tag is really parsed instead of being absent or 0 (issue #28).
+    qinq = handshake_frames(40502, 1000, 5000, QINQ_OUTER_VID, 0,
+                            inner_vlan_id=QINQ_INNER_VID)
+    qinq += teardown_frames(40502, 1001, 5001, QINQ_OUTER_VID, 0,
+                            inner_vlan_id=QINQ_INNER_VID)
+    return control, tagged, qinq
 
 
 def generate_all(out_dir: str) -> dict[str, int]:
-    # One pcap carries both the VLAN connection pair and the protocol sessions,
-    # so a single engine run verifies conn.log vlan/inner_vlan and the DB/TLS
-    # protocol fields. SMB is covered by the upstream traces in ci.sh.
-    vlan_control, vlan_tagged = vlan_frames()
+    # One pcap carries both the VLAN connection set (single tag, control, QinQ)
+    # and the protocol sessions, so a single engine run verifies conn.log
+    # vlan/inner_vlan and the DB/TLS protocol fields. SMB is covered by the
+    # upstream traces in ci.sh.
+    vlan_control, vlan_tagged, vlan_qinq = vlan_frames()
     gaps_frames = (
-        vlan_control + vlan_tagged
+        vlan_control + vlan_tagged + vlan_qinq
         + redis_frames()
         + postgresql_frames()
         + mysql_frames()
