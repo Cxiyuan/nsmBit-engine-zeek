@@ -6,5 +6,10 @@ out-http/
 out-phase1/
 out-body/
 out-phase3/
+out-phase4/
+out-phase4-smb1/
+out-phase4-smb2/
+out-phase5/
 fixtures/minimal.pcap
 fixtures/http.pcap
+fixtures/protocol-gaps.pcap

@@ -1,0 +1,4 @@
+# Committed pcap traces are binary test data; never apply text normalization.
+*.pcap binary
+# Provenance documents use LF like the other test sources.
+*.md text eol=lf
