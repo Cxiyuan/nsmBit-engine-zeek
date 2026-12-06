@@ -420,9 +420,10 @@ def ntlmssp_type2(challenge: bytes = b"12345678") -> bytes:
 
 
 def ntlmssp_type3(user: str = "user", domain: str = "", workstation: str = "") -> bytes:
-    user_b = user.encode()
-    domain_b = domain.encode()
-    workstation_b = workstation.encode()
+    # NEGOTIATE_UNICODE is set in NTLMSSP_FLAGS, so name fields are UTF-16LE.
+    user_b = user.encode("utf-16le")
+    domain_b = domain.encode("utf-16le")
+    workstation_b = workstation.encode("utf-16le")
     base = 64  # fixed Type3 fields before the payload
     domain_off = base
     user_off = base + len(domain_b)
