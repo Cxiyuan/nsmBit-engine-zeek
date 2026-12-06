@@ -154,23 +154,42 @@ def teardown_frames(client_port, client_seq, server_seq, vlan_id=0, vlan_pvid=0,
     ]
 
 
-def write_segments(client_port, client_isn, server_isn, segments, vlan_id=0, vlan_pvid=0,
+def session_frames(client_port, client_isn, server_isn, exchanges, vlan_id=0, vlan_pvid=0,
                    server_port=80):
-    """segments: list of (flags, payload); returns the list of TCP frames."""
+    """Build a bidirectional TCP session.
+
+    exchanges: list of (is_client, flags, payload). After every data segment the
+    opposite side sends an empty ACK. Sequence numbers advance only in the
+    direction that actually sends bytes, so the TCP stream stays in order.
+    """
     frames = handshake_frames(client_port, client_isn, server_isn, vlan_id, vlan_pvid,
                               server_port)
     client_seq = client_isn + 1
     server_seq = server_isn + 1
-    for flags, payload in segments:
-        frames.append(client_frame(client_port, client_seq, server_seq, flags, payload,
-                                   vlan_id, vlan_pvid, server_port))
-        client_seq += len(payload)
-        frames.append(server_frame(client_port, server_seq, client_seq, FLAG_ACK, b"",
-                                    vlan_id, vlan_pvid, server_port))
-        server_seq += len(payload)
+    for is_client, flags, payload in exchanges:
+        if is_client:
+            frames.append(client_frame(client_port, client_seq, server_seq, flags, payload,
+                                       vlan_id, vlan_pvid, server_port))
+            client_seq += len(payload)
+            frames.append(server_frame(client_port, server_seq, client_seq, FLAG_ACK, b"",
+                                       vlan_id, vlan_pvid, server_port))
+        else:
+            frames.append(server_frame(client_port, server_seq, client_seq, flags, payload,
+                                       vlan_id, vlan_pvid, server_port))
+            server_seq += len(payload)
+            frames.append(client_frame(client_port, client_seq, server_seq, FLAG_ACK, b"",
+                                       vlan_id, vlan_pvid, server_port))
     frames += teardown_frames(client_port, client_seq, server_seq, vlan_id, vlan_pvid,
                               server_port)
     return frames
+
+
+def write_segments(client_port, client_isn, server_isn, segments, vlan_id=0, vlan_pvid=0,
+                   server_port=80):
+    """Client-only payload segments with server ACKs (no server payload)."""
+    exchanges = [(True, flags, payload) for flags, payload in segments]
+    return session_frames(client_port, client_isn, server_isn, exchanges, vlan_id,
+                          vlan_pvid, server_port)
 
 
 def pack_frames(frames):
@@ -213,16 +232,25 @@ def resp_error(text: bytes) -> bytes:
 
 
 def redis_frames() -> list[bytes]:
-    segments = [
-        (FLAG_PSH | FLAG_ACK, resp_array(b"auth", b"raw", b"password")),
-        (FLAG_PSH | FLAG_ACK, resp_array(b"client", b"dbadmin")),
-        (FLAG_PSH | FLAG_ACK, resp_array(b"SELECT", b"0")),
-        (FLAG_PSH | FLAG_ACK, resp_array(b"GET", b"1")),
-        (FLAG_PSH | FLAG_ACK, resp_array(b"SET", b"key", b"val")),
-        (FLAG_PSH | FLAG_ACK, resp_error(b"ERR WRONGTYPE\r\n")),
+    # Each client command is answered by the server; the final GET returns a
+    # Redis error reply so Redis::error carries the error code. Server replies
+    # are required for the stock Redis analyzer to complete the request/response
+    # cycle and emit redis.log rows.
+    exchanges = [
+        (True, FLAG_PSH | FLAG_ACK, resp_array(b"auth", b"raw", b"password")),
+        (False, FLAG_PSH | FLAG_ACK, b"+OK\r\n"),
+        (True, FLAG_PSH | FLAG_ACK, resp_array(b"client", b"dbadmin")),
+        (False, FLAG_PSH | FLAG_ACK, b"+OK\r\n"),
+        (True, FLAG_PSH | FLAG_ACK, resp_array(b"SELECT", b"0")),
+        (False, FLAG_PSH | FLAG_ACK, b"+OK\r\n"),
+        (True, FLAG_PSH | FLAG_ACK, resp_array(b"GET", b"1")),
+        (False, FLAG_PSH | FLAG_ACK, b"$1\r\n1\r\n"),
+        (True, FLAG_PSH | FLAG_ACK, resp_array(b"SET", b"key", b"val")),
+        (False, FLAG_PSH | FLAG_ACK, b"+OK\r\n"),
+        (True, FLAG_PSH | FLAG_ACK, resp_array(b"GET", b"wrongtype")),
+        (False, FLAG_PSH | FLAG_ACK, b"-ERR WRONGTYPE\r\n"),
     ]
-    frames = write_segments(40600, 1000, 5000, segments, server_port=6379)
-    return frames
+    return session_frames(40600, 1000, 5000, exchanges, server_port=6379)
 
 
 # ---------------------------------------------------------------------------

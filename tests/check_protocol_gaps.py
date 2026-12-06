@@ -173,8 +173,8 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
         return fail(f"redis.log db_index expected '0', got {redis.get('db_index')!r}")
     if redis.get("auth_value") != "password":
         return fail(f"redis.log auth_value expected 'password', got {redis.get('auth_value')!r}")
-    if redis.get("error_code") != "ERR WRONGTYPE":
-        return fail(f"redis.log error_code expected 'ERR WRONGTYPE', got {redis.get('error_code')!r}")
+    if redis.get("error_code") != "ERR":
+        return fail(f"redis.log error_code expected 'ERR' (first token), got {redis.get('error_code')!r}")
     print(
         f"redis OK: acl_user={redis.get('acl_user')!r} client_name={redis.get('client_name')!r} "
         f"db_index={redis.get('db_index')!r} error_code={redis.get('error_code')!r} "
