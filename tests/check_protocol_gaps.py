@@ -65,7 +65,7 @@ def load_records(path: str, expect: bool = True):
 
 
 def _by_orig_p(records, orig_p: int):
-    matches = [(n, r) for n, r in records if r.get("id.orig_p") == str(orig_p)]
+    matches = [(n, r) for n, r in records if r.get("id.orig_p") == orig_p]
     if len(matches) != 1:
         return None
     return matches[0]
