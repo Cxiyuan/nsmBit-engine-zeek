@@ -238,14 +238,13 @@ def resp_error(text: bytes) -> bytes:
 
 
 def redis_frames() -> list[bytes]:
-    # Each client command is answered by the server; the final GET returns a
-    # Redis error reply so Redis::error carries the error code. Server replies
-    # are required for the stock Redis analyzer to complete the request/response
-    # cycle and emit redis.log rows.
+    # HELLO carries AUTH + SETNAME, so acl_user/client_name/auth_value can be
+    # asserted on a logged HELLO row (stock Redis does not log AUTH). Then
+    # SELECT/GET/SET and a final GET that returns a Redis error reply.
     exchanges = [
-        (True, FLAG_PSH | FLAG_ACK, resp_array(b"auth", b"raw", b"password")),
-        (False, FLAG_PSH | FLAG_ACK, b"+OK\r\n"),
-        (True, FLAG_PSH | FLAG_ACK, resp_array(b"client", b"dbadmin")),
+        (True, FLAG_PSH | FLAG_ACK,
+         resp_array(b"HELLO", b"3", b"AUTH", b"raw", b"password",
+                    b"SETNAME", b"dbadmin")),
         (False, FLAG_PSH | FLAG_ACK, b"+OK\r\n"),
         (True, FLAG_PSH | FLAG_ACK, resp_array(b"SELECT", b"0")),
         (False, FLAG_PSH | FLAG_ACK, b"+OK\r\n"),
