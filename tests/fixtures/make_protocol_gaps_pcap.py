@@ -72,11 +72,11 @@ def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, fl
     _next_ident += 1
 
     if vlan_id:
-        # Standard 802.1Q Ethernet frame: 6+6+2(ethertype 0x8100)+2(vlan id)+2(pvid)=18 bytes.
-        # Using 0x8100 (802.1Q ethertype) is required or Zeek does not recognize the
-        # frame as VLAN-tagged and will not emit conn.log vlan/inner_vlan.
+        # Standard 802.1Q Ethernet frame: dst(6) + src(6) + ethertype(2) +
+        # tci(2) = 16 bytes. tci is a single 16-bit field: vlan_id << 12 | pvid.
+        tci = (vlan_id << 12) | vlan_pvid
         ethernet_header = (dst_mac + src_mac + struct.pack("!H", 0x8100)
-                           + struct.pack("!HH", vlan_id, vlan_pvid))
+                           + struct.pack("!H", tci))
     else:
         ethernet_header = dst_mac + src_mac + struct.pack("!H", 0x0800)
 
