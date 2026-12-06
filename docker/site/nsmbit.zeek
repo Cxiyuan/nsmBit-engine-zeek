@@ -12,6 +12,14 @@
 # Ensure the WebSocket analyzer (and the websocket_frame event used for
 # ws_frame_count) is active even if the stock init-default set changes.
 @load base/protocols/websocket
+# P1 stock protocol coverage: SMB command log, conn VLAN fields, and explicit
+# base analyzers for MySQL/PostgreSQL/Redis/SSL record types and events.
+@load base/protocols/mysql
+@load base/protocols/postgresql
+@load base/protocols/redis
+@load base/protocols/ssl
+@load policy/protocols/smb/log-cmds.zeek
+@load policy/protocols/conn/vlan-logging.zeek
 # File analysis framework: Files::Info and Files::add_analyzer. The entropy
 # analyzer itself is a built-in file analyzer (Files::ANALYZER_ENTROPY), no
 # entropy policy needs to be loaded.
@@ -1064,3 +1072,619 @@ event connection_state_remove(c: connection) &priority=0
 # deferred pending legal review and is not implemented here. conn_weird only
 # covers active connections; expired_conn_weird fires after conn.log is written
 # and is therefore not included in weird_names.
+
+# ---------------------------------------------------------------------------
+# Protocol field gaps (P1 stock protocols).
+#
+# Additive enrichment of stock Zeek 9.0.1 protocol logs only. No P2/P3
+# protocols, no plugins, and no pcap-only fields. Every added field is
+# &log &optional: it is omitted when the underlying event/value is unavailable
+# rather than filled with a fabricated default.
+#
+# Privacy: raw values are retained by user decision. No masking or hashing.
+# MySQL arguments/queries, PostgreSQL user/database/query text, and Redis AUTH
+# passwords are conditionally P0; production access to these logs must be
+# restricted. capture_redis_auth only gates the Redis AUTH password field
+# (default T = raw, per user approval).
+const capture_redis_auth: bool = T &redef;
+
+# SMB command log and conn VLAN fields come from the stock policies loaded at
+# the top: policy/protocols/smb/log-cmds.zeek (smb_cmd.log with SMB::CmdInfo)
+# and policy/protocols/conn/vlan-logging.zeek (Conn::Info vlan/inner_vlan).
+# No new log stream is created here and the stock log-cmds policy is neither
+# copied nor modified. Only missing SMB::CmdInfo fields are filled.
+#
+# Stock ordering (Zeek 9.0.1), which drives how fields must be propagated:
+#   * The SMB analyzer raises smb2_message/smb1_message as soon as the PDU
+#     header is parsed, before the body-specific events (for example
+#     smb2_tree_connect_response). The body is parsed afterwards.
+#   * base/protocols/smb/smb2-main.zeek sets current_cmd/current_tree at
+#     smb2_message &priority=5. policy/protocols/smb/log-cmds.zeek writes the
+#     smb_cmd row at smb2_message &priority=-5, for responses only.
+#   * Therefore the TREE_CONNECT response row is written before the response
+#     body carrying the real share_type is parsed. A TREE_CONNECT row itself
+#     cannot get tree_service under the stock ordering; later CREATE/WRITE/
+#     READ/CLOSE rows can, because the share type is cached when the response
+#     body is parsed and propagated on the following messages.
+#   * NEGOTIATE, SESSION_SETUP_ANDX and TREE_CONNECT_ANDX are in the stock
+#     deferred_logging_cmds set and produce no smb_cmd row on success. Later
+#     non-deferred SMB1 commands (TRANS2, NT_CREATE_ANDX, ...) do. Stock
+#     smb1_message &priority=5 already copies current_tree$path/$service to
+#     current_cmd$tree/$tree_service, so SMB1 tree fields are not recreated
+#     here; only the connection-level NTLM username is propagated.
+#   * SMB::TreeInfo$share_type has &default="DISK". That default is not proof
+#     that a TREE_CONNECT response was parsed, so it is never used here as a
+#     real share type. Only SMB2::share_types[response$share_type], extracted
+#     from a parsed response body, is cached below.
+#   * Every filled field is &optional in SMB::CmdInfo: when the source value
+#     is absent the field stays absent instead of being fabricated.
+#
+# SMB2 has no subcommand concept: sub_command remains SMB1-only (set by the
+# stock SMB1 TRANS2/TRANS handlers); SMB2 sub_command is not applicable.
+
+# Connection-level cache of real SMB2 share types. SMB2 tree ids are scoped to
+# a session, so the key is "session_id:tree_id" (SMB3 may multiplex sessions on
+# one TCP connection). The cache is kept on the connection rather than in
+# SMB::CmdInfo so the stock log schema is not polluted. It is populated only
+# from a parsed TREE_CONNECT response body.
+redef record connection += {
+    nsmbit_smb2_tree_share_types: table[string] of string &optional;
+};
+
+function nsmbit_smb2_tree_key(hdr: SMB2::Header): string
+    {
+    return fmt("%d:%d", hdr$session_id, hdr$tree_id);
+    }
+
+# TREE_CONNECT request body: record the share path on the in-flight command so
+# the TREE_CONNECT row still carries tree. Stock smb2_tree_connect_request
+# runs at &priority=5 and only sets current_tree$path.
+event smb2_tree_connect_request(c: connection, hdr: SMB2::Header, path: string) &priority=0
+    {
+    if ( c?$smb_state && c$smb_state?$current_cmd )
+        c$smb_state$current_cmd$tree = path;
+    }
+
+# TREE_CONNECT response body: cache the share type that was actually parsed
+# from the response. The stock handler at &priority=5 maps response$share_type
+# into current_tree$share_type; this handler runs after it. The row for this
+# response was already written by smb2_message &priority=-5, which is the stock
+# ordering limitation described above. Do not fall back to
+# TreeInfo$share_type, whose &default="DISK" would fabricate a value.
+event smb2_tree_connect_response(c: connection, hdr: SMB2::Header,
+                                 response: SMB2::TreeConnectResponse) &priority=-10
+    {
+    if ( ! c?$nsmbit_smb2_tree_share_types )
+        c$nsmbit_smb2_tree_share_types = table();
+
+    c$nsmbit_smb2_tree_share_types[nsmbit_smb2_tree_key(hdr)] =
+        SMB2::share_types[response$share_type];
+    }
+
+# Remove the cached share type when the tree is disconnected. A later
+# TREE_CONNECT response for the same session/tree key would overwrite it, but
+# deleting here keeps the table bounded on long-lived connections. The stock
+# SMB2 analyzer emits no LOGOFF body event in Zeek 9.0.1, so TREE_DISCONNECT is
+# the cleanup point available to policy scripts.
+event smb2_tree_disconnect_request(c: connection, hdr: SMB2::Header) &priority=0
+    {
+    if ( c?$nsmbit_smb2_tree_share_types )
+        delete c$nsmbit_smb2_tree_share_types[nsmbit_smb2_tree_key(hdr)];
+    }
+
+# Per-command SMB2 propagation, between stock &priority=5 (current_cmd and
+# current_tree are ready) and stock &priority=-5 (the row is written). Copy
+# connection state only when it exists; absent values stay absent.
+event smb2_message(c: connection, hdr: SMB2::Header, is_orig: bool) &priority=0
+    {
+    if ( ! c?$smb_state || ! c$smb_state?$current_cmd )
+        return;
+
+    if ( c?$ntlm && c$ntlm?$username )
+        c$smb_state$current_cmd$username = c$ntlm$username;
+
+    if ( c$smb_state?$current_tree && c$smb_state$current_tree?$path )
+        c$smb_state$current_cmd$tree = c$smb_state$current_tree$path;
+
+    local key = nsmbit_smb2_tree_key(hdr);
+    if ( c?$nsmbit_smb2_tree_share_types &&
+         key in c$nsmbit_smb2_tree_share_types )
+        c$smb_state$current_cmd$tree_service =
+            c$nsmbit_smb2_tree_share_types[key];
+    }
+
+# Per-command SMB1 username propagation. Stock smb1_message &priority=5 already
+# sets current_cmd$tree/$tree_service from the connection's current tree, so
+# those are not recreated here. Only the connection-level NTLM username is
+# copied, so later non-deferred SMB1 rows carry the authenticated user.
+event smb1_message(c: connection, hdr: SMB1::Header, is_orig: bool) &priority=0
+    {
+    if ( ! c?$smb_state || ! c$smb_state?$current_cmd )
+        return;
+
+    if ( c?$ntlm && c$ntlm?$username )
+        c$smb_state$current_cmd$username = c$ntlm$username;
+    }
+
+# NTLM Type3 sets c$ntlm$username in stock base/protocols/ntlm/main.zeek at
+# &priority=5; this handler runs after it. It only fills the command that is in
+# flight during SESSION_SETUP, so that row can carry the user immediately.
+# Later commands are filled by the smb2_message/smb1_message handlers above.
+event ntlm_authenticate(c: connection, request: NTLM::Authenticate) &priority=-5
+    {
+    if ( c?$smb_state && c$smb_state?$current_cmd && c?$ntlm && c$ntlm?$username )
+        c$smb_state$current_cmd$username = c$ntlm$username;
+    }
+
+# --- MySQL ------------------------------------------------------------------
+type NsmbitMySQLSession: record {
+    user: string &optional;
+    database: string &optional;
+    tls: bool &default=F;
+    auth_success: bool &optional;
+};
+
+redef record connection += {
+    nsmbit_mysql_session: NsmbitMySQLSession &optional;
+};
+
+redef record MySQL::Info += {
+    # Session-level values copied onto each command row.
+    user: string &log &optional;
+    database: string &log &optional;
+    tls: bool &log &optional;
+    # Login result, when OK/error/EOF for the login command is observable.
+    auth_success: bool &log &optional;
+    # Error code for this command, when the server returned an error.
+    error_code: count &log &optional;
+    # Result-set row count and sum of row field bytes, only when rows are seen.
+    result_rows: count &log &optional;
+    result_bytes: count &log &optional;
+};
+
+function get_mysql_session(c: connection): NsmbitMySQLSession
+    {
+    if ( ! c?$nsmbit_mysql_session )
+        c$nsmbit_mysql_session = NsmbitMySQLSession();
+    return c$nsmbit_mysql_session;
+    }
+
+event mysql_handshake(c: connection, username: string) &priority=-5
+    {
+    local session = get_mysql_session(c);
+    session$user = username;
+    if ( c?$mysql )
+        {
+        c$mysql$user = username;
+        c$mysql$tls = session$tls;
+        if ( session?$auth_success )
+            c$mysql$auth_success = session$auth_success;
+        }
+    }
+
+event mysql_change_user(c: connection, username: string) &priority=-5
+    {
+    local session = get_mysql_session(c);
+    session$user = username;
+    if ( c?$mysql )
+        c$mysql$user = username;
+    }
+
+event mysql_ssl_request(c: connection) &priority=0
+    {
+    local session = get_mysql_session(c);
+    session$tls = T;
+    if ( c?$mysql )
+        c$mysql$tls = T;
+    }
+
+event mysql_command_request(c: connection, command: count, arg: string) &priority=0
+    {
+    if ( ! c?$mysql )
+        return;
+
+    local session = get_mysql_session(c);
+    if ( session?$user )
+        c$mysql$user = session$user;
+    if ( session?$database )
+        c$mysql$database = session$database;
+    c$mysql$tls = session$tls;
+    if ( session?$auth_success )
+        c$mysql$auth_success = session$auth_success;
+
+    # COM_INIT_DB (2): argument is the database name. The stock script strips
+    # a trailing NUL; do the same for the session copy.
+    if ( command == 2 )
+        {
+        local database = sub(arg, /\0$/, "");
+        c$mysql$database = database;
+        session$database = database;
+        }
+    }
+
+event mysql_ok(c: connection, affected_rows: count) &priority=0
+    {
+    if ( ! c?$mysql || ! c$mysql?$cmd || c$mysql$cmd != "login" )
+        return;
+    c$mysql$auth_success = T;
+    local session = get_mysql_session(c);
+    session$auth_success = T;
+    }
+
+event mysql_error(c: connection, code: count, msg: string) &priority=0
+    {
+    if ( ! c?$mysql )
+        return;
+    c$mysql$error_code = code;
+    if ( c$mysql?$cmd && c$mysql$cmd == "login" )
+        {
+        c$mysql$auth_success = F;
+        local session = get_mysql_session(c);
+        session$auth_success = F;
+        }
+    }
+
+event mysql_eof(c: connection, is_intermediate: bool) &priority=0
+    {
+    if ( is_intermediate || ! c?$mysql || ! c$mysql?$cmd || c$mysql$cmd != "login" )
+        return;
+    if ( ! c$mysql?$auth_success )
+        {
+        c$mysql$auth_success = T;
+        local session = get_mysql_session(c);
+        session$auth_success = T;
+        }
+    }
+
+event mysql_result_row(c: connection, row: string_vec) &priority=0
+    {
+    if ( ! c?$mysql )
+        return;
+    if ( ! c$mysql?$result_rows )
+        c$mysql$result_rows = 0;
+    if ( ! c$mysql?$result_bytes )
+        c$mysql$result_bytes = 0;
+    c$mysql$result_rows += 1;
+
+    local i: count = 0;
+    while ( i < |row| )
+        {
+        c$mysql$result_bytes += |row[i]|;
+        ++i;
+        }
+    }
+
+# --- PostgreSQL -------------------------------------------------------------
+redef record PostgreSQL::State += {
+    auth_pending: bool &default=F;
+    # Set once authentication has begun: the first authentication_request has
+    # selected the method, or an error_response has ended the attempt. Later
+    # steps of multi-step authentication (SASLContinue/SASLFinal,
+    # GSSAPIContinue) must not overwrite the selected method.
+    auth_started: bool &default=F;
+    query_start: time &optional;
+    # Authentication context persists across records so every postgresql.log
+    # row for this connection can carry auth_method/auth_success.
+    auth_method: string &optional;
+    auth_success: bool &optional;
+};
+
+redef record PostgreSQL::Info += {
+    # SSL negotiation result: true if the server accepted TLS ("S").
+    tls: bool &log &optional;
+    # Authentication method selected by the initial authentication request.
+    auth_method: string &log &optional;
+    # Authentication result, when authentication_ok/error is observable.
+    auth_success: bool &log &optional;
+    # SQLSTATE from the ErrorResponse field with code "C".
+    error_code: string &log &optional;
+    # SimpleQuery -> ReadyForQuery duration; absent for other query paths.
+    query_duration: interval &log &optional;
+};
+
+# Copy persisted authentication context onto the current postgresql record.
+# Stock emit_log() deletes c$postgresql after each row, so auth fields set on
+# the startup/auth row would otherwise be lost for subsequent query rows.
+function copy_pg_auth(c: connection)
+    {
+    if ( ! c?$postgresql || ! c?$postgresql_state )
+        return;
+    if ( c$postgresql_state?$auth_method )
+        c$postgresql$auth_method = c$postgresql_state$auth_method;
+    if ( c$postgresql_state?$auth_success )
+        c$postgresql$auth_success = c$postgresql_state$auth_success;
+    }
+
+event PostgreSQL::ssl_reply(c: connection, b: string) &priority=5
+    {
+    # ssl_request (stock, priority 0) creates c$postgresql first. If it is not
+    # present, skip rather than fabricate a record.
+    if ( c?$postgresql )
+        {
+        c$postgresql$tls = (b == "S");
+        copy_pg_auth(c);
+        }
+    }
+
+event PostgreSQL::authentication_request(c: connection, identifier: count, data: string) &priority=-1
+    {
+    if ( ! c?$postgresql || ! c?$postgresql_state )
+        return;
+    # Multi-step authentication raises one request per step: SCRAM-SHA-256 is
+    # SASL(10) -> SASLContinue(11) -> SASLFinal(12), GSSAPI is GSSAPI(7) ->
+    # GSSAPIContinue(8). Only the first request selects the authentication
+    # method; continuation steps must not replace it, otherwise every later
+    # postgresql.log row would report SASLFinal/SASLContinue instead of the
+    # real method. auth_started also stays set after a failed attempt so a
+    # later request cannot overwrite what was actually attempted.
+    if ( c$postgresql_state$auth_started )
+        {
+        c$postgresql_state$auth_pending = T;
+        return;
+        }
+    local method = PostgreSQL::auth_ids[identifier];
+    c$postgresql$auth_method = method;
+    c$postgresql_state$auth_method = method;
+    c$postgresql_state$auth_started = T;
+    c$postgresql_state$auth_pending = T;
+    }
+
+event PostgreSQL::authentication_ok(c: connection) &priority=-1
+    {
+    if ( ! c?$postgresql || ! c?$postgresql_state )
+        return;
+    c$postgresql$auth_success = T;
+    c$postgresql_state$auth_success = T;
+    c$postgresql_state$auth_pending = F;
+    c$postgresql_state$auth_started = T;
+    }
+
+event PostgreSQL::error_response_identified_field(c: connection, code: string, value: string) &priority=-1
+    {
+    if ( c?$postgresql && code == "C" )
+        c$postgresql$error_code = value;
+    }
+
+event PostgreSQL::error_response(c: connection) &priority=5
+    {
+    if ( ! c?$postgresql || ! c?$postgresql_state )
+        return;
+    copy_pg_auth(c);
+    # A failed authentication ends the attempt; keep auth_started set so a
+    # later authentication_request cannot replace the attempted method.
+    c$postgresql_state$auth_started = T;
+    if ( c$postgresql_state$auth_pending )
+        {
+        c$postgresql$auth_success = F;
+        c$postgresql_state$auth_success = F;
+        c$postgresql_state$auth_pending = F;
+        }
+    }
+
+event PostgreSQL::simple_query(c: connection, query: string) &priority=-5
+    {
+    if ( c?$postgresql_state )
+        c$postgresql_state$query_start = network_time();
+    copy_pg_auth(c);
+    }
+
+event PostgreSQL::ready_for_query(c: connection, transaction_status: string) &priority=5
+    {
+    if ( c?$postgresql )
+        copy_pg_auth(c);
+    if ( c?$postgresql && c?$postgresql_state && c$postgresql_state?$query_start )
+        {
+        c$postgresql$query_duration = network_time() - c$postgresql_state$query_start;
+        delete c$postgresql_state$query_start;
+        }
+    }
+
+event PostgreSQL::terminate(c: connection) &priority=5
+    {
+    copy_pg_auth(c);
+    }
+
+# --- Redis ------------------------------------------------------------------
+type NsmbitRedisSession: record {
+    acl_user: string &optional;
+    client_name: string &optional;
+    db_index: string &optional;
+    # AUTH password is remembered for exactly one following command row so it
+    # remains observable when a consumer ignores the first log line.
+    pending_auth_value: string &optional;
+};
+
+redef record connection += {
+    nsmbit_redis_session: NsmbitRedisSession &optional;
+};
+
+redef record Redis::Info += {
+    # ACL user from AUTH/HELLO, copied onto subsequent command rows.
+    acl_user: string &log &optional;
+    # Client name from CLIENT SETNAME / HELLO SETNAME.
+    client_name: string &log &optional;
+    # DB index from SELECT, as the raw argument string.
+    db_index: string &log &optional;
+    # True if the connection has SSL state; Redis-over-TLS is usually not
+    # parsed by the Redis analyzer, so this is only set on parsed records.
+    tls: bool &log &optional;
+    # Redis error code (first token of the error reply, e.g. ERR/WRONGTYPE).
+    error_code: string &log &optional;
+    # Raw AUTH password/value. Set on the AUTH/HELLO row and also attached to
+    # the next command row (stock Redis logs HELLO, but some consumers only
+    # process later rows). Gated by capture_redis_auth. The analyzer caps event
+    # strings at Redis::max_value_size (250 bytes stock), so longer secrets may
+    # truncate.
+    auth_value: string &log &optional;
+};
+
+function get_redis_session(c: connection): NsmbitRedisSession
+    {
+    if ( ! c?$nsmbit_redis_session )
+        c$nsmbit_redis_session = NsmbitRedisSession();
+    return c$nsmbit_redis_session;
+    }
+
+event Redis::command(c: connection, cmd: Redis::Command) &priority=-5
+    {
+    if ( ! c?$redis )
+        return;
+
+    local session = get_redis_session(c);
+    if ( session?$acl_user )
+        c$redis$acl_user = session$acl_user;
+    if ( session?$client_name )
+        c$redis$client_name = session$client_name;
+    if ( session?$db_index )
+        c$redis$db_index = session$db_index;
+    c$redis$tls = c?$ssl;
+
+    # Attach the AUTH password to exactly one following command row.
+    if ( session?$pending_auth_value )
+        {
+        c$redis$auth_value = session$pending_auth_value;
+        delete session$pending_auth_value;
+        }
+
+    if ( |cmd$raw| == 0 )
+        return;
+
+    local verb = to_lower(cmd$raw[0]);
+
+    if ( verb == "auth" )
+        {
+        if ( |cmd$raw| >= 3 )
+            {
+            session$acl_user = cmd$raw[1];
+            c$redis$acl_user = cmd$raw[1];
+            if ( capture_redis_auth )
+                {
+                c$redis$auth_value = cmd$raw[2];
+                session$pending_auth_value = cmd$raw[2];
+                }
+            }
+        else if ( |cmd$raw| == 2 )
+            {
+            if ( capture_redis_auth )
+                {
+                c$redis$auth_value = cmd$raw[1];
+                session$pending_auth_value = cmd$raw[1];
+                }
+            }
+        }
+    else if ( verb == "hello" )
+        {
+        local i: count = 1;
+        local token: string;
+        while ( i < |cmd$raw| )
+            {
+            token = to_lower(cmd$raw[i]);
+            if ( token == "auth" && i + 2 < |cmd$raw| )
+                {
+                session$acl_user = cmd$raw[i + 1];
+                c$redis$acl_user = cmd$raw[i + 1];
+                if ( capture_redis_auth )
+                    {
+                    c$redis$auth_value = cmd$raw[i + 2];
+                    session$pending_auth_value = cmd$raw[i + 2];
+                    }
+                i += 3;
+                }
+            else if ( token == "setname" && i + 1 < |cmd$raw| )
+                {
+                session$client_name = cmd$raw[i + 1];
+                c$redis$client_name = cmd$raw[i + 1];
+                i += 2;
+                }
+            else
+                ++i;
+            }
+        }
+    else if ( verb == "client" && |cmd$raw| >= 3 && to_lower(cmd$raw[1]) == "setname" )
+        {
+        session$client_name = cmd$raw[2];
+        c$redis$client_name = cmd$raw[2];
+        }
+    else if ( verb == "select" && |cmd$raw| >= 2 )
+        {
+        session$db_index = cmd$raw[1];
+        c$redis$db_index = cmd$raw[1];
+        }
+    }
+
+event Redis::error(c: connection, data: Redis::ReplyData) &priority=5
+    {
+    if ( ! c?$redis )
+        return;
+
+    # Redis error replies carry a leading '-' in the wire format. Strip it if
+    # present and take the first token as the error code.
+    local value = data$value;
+    if ( |value| > 0 && sub_bytes(value, 1, 1) == "-" )
+        value = sub_bytes(value, 2, |value| - 1);
+    local space = strstr(value, " ");
+    if ( space > 1 )
+        c$redis$error_code = sub_bytes(value, 1, space - 1);
+    else if ( |value| > 0 )
+        c$redis$error_code = value;
+    }
+
+# --- TLS certificate chains -------------------------------------------------
+# Zeek 9.0.1 ssl.log already has validation_status (stock local.zeek loads
+# policy/protocols/ssl/validate-certs.zeek) and cert_chain_fps/
+# client_cert_chain_fps. It does NOT have cert_chain_fuids/
+# client_cert_chain_fuids, so derive them from the existing
+# SSL::Info$cert_chain / client_cert_chain (vector of Files::Info) before the
+# SSL record is written.
+redef record SSL::Info += {
+    cert_chain_fuids: vector of string &log &optional;
+    client_cert_chain_fuids: vector of string &log &optional;
+};
+
+# ssl/files.zeek's ssl_finishing hook runs at priority 20 and fills the fps
+# vectors; this hook runs after it and before ssl_established's priority -5
+# finish()/Log::write. If the certificate files were not parsed, the vectors
+# stay unset (pcap/plugin limitation).
+hook SSL::ssl_finishing(c: connection) &priority=15
+    {
+    if ( c?$ssl && c$ssl?$cert_chain )
+        {
+        local cert_fuids: vector of string = vector();
+        local cert_i: count = 0;
+        while ( cert_i < |c$ssl$cert_chain| )
+            {
+            cert_fuids += c$ssl$cert_chain[cert_i]$fuid;
+            ++cert_i;
+            }
+        if ( |cert_fuids| > 0 )
+            c$ssl$cert_chain_fuids = cert_fuids;
+        }
+
+    if ( c?$ssl && c$ssl?$client_cert_chain )
+        {
+        local client_fuids: vector of string = vector();
+        local client_i: count = 0;
+        while ( client_i < |c$ssl$client_cert_chain| )
+            {
+            client_fuids += c$ssl$client_cert_chain[client_i]$fuid;
+            ++client_i;
+            }
+        if ( |client_fuids| > 0 )
+            c$ssl$client_cert_chain_fuids = client_fuids;
+        }
+    }
+
+# Known P1 limitations (reported, not faked):
+#   * MySQL over TLS: mysql_ssl_request is observed, but the encrypted handshake
+#     may not be parsed, so no mysql.log row (and no tls/auth_success) may exist.
+#   * MySQL result-set bytes/rows: result_rows/result_bytes come from
+#     mysql_result_row; an empty result set leaves them unset.
+#   * PostgreSQL query duration is only available for SimpleQuery ->
+#     ReadyForQuery; extended-protocol queries have no start event here.
+#     Result-set byte size has no stock event; stock rows counts rows.
+#   * Redis-over-TLS is generally not parsed by the Redis analyzer; tls is only
+#     emitted on parsed Redis rows. Redis::max_value_size (250) may truncate
+#     long AUTH values. Pipelined error replies may attach error_code to the
+#     record currently being logged.
+#   * SSL cert chain fuids require the certificate files to be parsed; empty
+#     chains leave the vectors unset.
