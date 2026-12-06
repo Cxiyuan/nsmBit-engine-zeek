@@ -41,10 +41,11 @@ def find_vlan_frames(pcap_path: str) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 1:
+    # argv[0] is the script path; the pcap path is argv[1].
+    if len(argv) != 2:
         print(f"usage: {argv[0]} <pcap>", file=sys.stderr)
         return 2
-    find_vlan_frames(argv[0])
+    find_vlan_frames(argv[1])
     return 0
 
 
