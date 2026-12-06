@@ -657,29 +657,7 @@ assert_json_log "$phase4_out/conn.log"
 # Diagnostic (test-side): dump the raw 802.1Q frame bytes from the generated
 # pcap so the missing tagged connection can be inspected instead of silently
 # passed. This only inspects the test fixture, never the application.
-python3 - <<'PY'
-import struct
-pcap_path = "$REPO_ROOT/tests/fixtures/protocol-gaps.pcap"
-with open(pcap_path, "rb") as handle:
-    data = handle.read()
-magic, ver_major, ver_minor, _, _, snaplen, linktype = struct.unpack_from("<IHHIIII", data, 0)
-print(f"diagnostic pcap: magic=0x{magic:08x} snaplen={snaplen} linktype={linktype}")
-off = 24
-count = 0
-found = 0
-while off + 14 < len(data):
-    ts, usec, origlen, caplen = struct.unpack_from("<IIII", data, off)
-    frame = data[off + 14:off + 14 + min(caplen, origlen)]
-    off += 16
-    if len(frame) >= 16 and frame[12:14].hex() == "8100":
-        print(f"diagnostic VLAN frame offset={off - 16} len={len(frame)} hex={frame.hex()}")
-        found += 1
-        if found >= 2:
-            break
-    count += 1
-if found == 0:
-    print("diagnostic: no 802.1Q frame found in pcap")
-PY
+python3 tests/_phase4_diag.py "$REPO_ROOT/tests/fixtures/protocol-gaps.pcap"
 if ! python3 tests/check_protocol_gaps.py --vlan "$phase4_out/conn.log"; then
     fail "Phase 4 conn.log VLAN/inner_vlan assertions failed"
 fi
