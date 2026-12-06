@@ -295,13 +295,15 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 2:
+    # argv[0] is the script path; command-line args start at argv[1].
+    args = argv[1:]
+    if len(args) < 2:
         print(f"usage: {argv[0]} --vlan <conn.log> | --engine <conn.log> <logs_dir> "
               f"| --redis-auth-off <conn.log>",
               file=sys.stderr)
         return 2
-    mode = argv[0]
-    rest = argv[1:]
+    mode = args[0]
+    rest = args[1:]
     if mode == "--vlan" and len(rest) == 1:
         return assert_vlan_mode(rest[0])
     if mode == "--engine" and len(rest) == 2:
