@@ -155,7 +155,7 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
     redis_records, error = load_records(str(redis_path), expect=True)
     if error is not None:
         return error
-    redis_rows = [r for n, r in redis_records if n > 1]
+    redis_rows = [r for n, r in redis_records if n >= 1]
     if not redis_rows:
         print("blocked: redis.log has no session rows; Redis field coverage unverified "
               "(未测/实现缺口)", file=sys.stderr)
@@ -238,7 +238,7 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
         mysql_records, error = load_records(str(mysql_path), expect=True)
         if error is not None:
             return error
-        mysql_rows = [r for n, r in mysql_records if n > 1]
+        mysql_rows = [r for n, r in mysql_records if n >= 1]
         if not mysql_rows:
             msg = "mysql.log has no session rows; MySQL field coverage unverified (未测/实现缺口)"
             print(f"blocked: {msg}", file=sys.stderr)
@@ -306,7 +306,7 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
         pg_records, error = load_records(str(pg_path), expect=True)
         if error is not None:
             return error
-        pg_rows = [r for n, r in pg_records if n > 1]
+        pg_rows = [r for n, r in pg_records if n >= 1]
         if not pg_rows:
             msg = "postgresql.log has no session rows; PostgreSQL field coverage unverified (未测/实现缺口)"
             print(f"blocked: {msg}", file=sys.stderr)
@@ -381,7 +381,7 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
         smb_records, error = load_records(str(smb_path), expect=True)
         if error is not None:
             return error
-        smb_rows = [r for n, r in smb_records if n > 1]
+        smb_rows = [r for n, r in smb_records if n >= 1]
         if not smb_rows:
             msg = "smb_cmd.log has no session rows; SMB field coverage unverified (未测/实现缺口)"
             print(f"blocked: {msg}", file=sys.stderr)
@@ -432,7 +432,7 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
         ssl_records, error = load_records(str(ssl_path), expect=True)
         if error is not None:
             return error
-        ssl_rows = [r for n, r in ssl_records if n > 1]
+        ssl_rows = [r for n, r in ssl_records if n >= 1]
         if not ssl_rows:
             msg = "ssl.log has no rows; TLS coverage unverified (未测/实现缺口)"
             print(f"blocked: {msg}", file=sys.stderr)
@@ -526,7 +526,7 @@ def assert_redis_auth_off(conn_path: str) -> int:
     if error is not None:
         return error
 
-    redis_rows = [r for n, r in redis_records if n > 1]
+    redis_rows = [r for n, r in redis_records if n >= 1]
     if not redis_rows:
         return fail("redis.log (capture_redis_auth=F) has no session rows")
 
