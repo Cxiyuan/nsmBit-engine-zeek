@@ -162,7 +162,7 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
         return fail("phase4 Redis is required for this gate but redis.log has no rows")
 
     def rows_for(name: str):
-        return [r for r in redis_rows if r.get("cmd.name") == name]
+        return [r for r in redis_rows if str(r.get("cmd.name", "")).lower() == name]
 
     hello_rows = rows_for("hello")
     auth_rows = rows_for("auth")
@@ -202,22 +202,30 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
             f"error_code={error_rows[0].get('error_code')!r}"
         )
     else:
-        # AUTH is not logged by stock Redis and HELLO is also absent: report the
-        # two session fields as blocked instead of fabricating them.
+        # HELLO/AUTH are not logged by stock Redis. acl_user and client_name are
+        # still copied onto subsequent command rows; auth_value is only set on the
+        # HELLO/AUTH row, so it is not observable and is reported as blocked.
         acl_rows = [r for r in redis_rows if r.get("acl_user") == "raw"]
+        name_rows = [r for r in redis_rows if r.get("client_name") == "dbadmin"]
         if not acl_rows:
             print("diagnostic redis rows:", file=sys.stderr)
             for row in redis_rows:
                 print(f"  {row}", file=sys.stderr)
             return fail("redis.log: no row carries acl_user='raw'")
-        blocked_msg = ("redis.log: no HELLO/AUTH row, so auth_value/client_name were not "
-                       "observable (未测/实现缺口); acl_user/db_index/error_code were verified")
+        if not name_rows:
+            print("diagnostic redis rows:", file=sys.stderr)
+            for row in redis_rows:
+                print(f"  {row}", file=sys.stderr)
+            return fail("redis.log: no row carries client_name='dbadmin'")
+        blocked_msg = ("redis.log: HELLO/AUTH is not logged by stock Redis, so auth_value is "
+                       "not observable (未测/实现缺口); acl_user/client_name/db_index/error_code "
+                       "were verified")
         print(f"blocked: {blocked_msg}", file=sys.stderr)
         print(
             f"redis OK (partial): acl_user={acl_rows[0].get('acl_user')!r} "
+            f"client_name={name_rows[0].get('client_name')!r} "
             f"db_index={select_rows[0].get('db_index')!r} "
-            f"error_code={error_rows[0].get('error_code')!r}; "
-            f"auth_value/client_name blocked"
+            f"error_code={error_rows[0].get('error_code')!r}; auth_value blocked"
         )
 
     # ---- MySQL (blocked if analyzer produced no row) ------------------------------
@@ -417,7 +425,7 @@ def assert_redis_auth_off(conn_path: str) -> int:
         return fail("redis.log (capture_redis_auth=F) has no session rows")
 
     def rows_for(name: str):
-        return [r for r in redis_rows if r.get("cmd.name") == name]
+        return [r for r in redis_rows if str(r.get("cmd.name", "")).lower() == name]
 
     hello_rows = rows_for("hello")
     select_rows = rows_for("select")
@@ -434,11 +442,24 @@ def assert_redis_auth_off(conn_path: str) -> int:
                     f"got {error_rows[0].get('error_code')!r}")
 
     if not hello_rows:
+        # HELLO/AUTH are not logged; acl_user/client_name are copied onto later
+        # command rows. auth_value is only set on the HELLO/AUTH row, so the
+        # capture_redis_auth=F gating assertion cannot be observed from logs.
+        acl_rows = [r for r in redis_rows if r.get("acl_user") == "raw"]
+        name_rows = [r for r in redis_rows if r.get("client_name") == "dbadmin"]
+        if not acl_rows:
+            return fail("redis.log (capture_redis_auth=F): no row carries acl_user='raw'")
+        if not name_rows:
+            return fail("redis.log (capture_redis_auth=F): no row carries client_name='dbadmin'")
+        if any("auth_value" in r for r in redis_rows):
+            return fail("redis.log capture_redis_auth=F: auth_value must be absent on every row")
         print("blocked: redis.log capture_redis_auth=F has no HELLO row; auth_value gating "
-              "not observable (未测/实现缺口); acl_user/db_index/error_code verified",
+              "not observable (未测/实现缺口); acl_user/client_name/db_index/error_code verified",
               file=sys.stderr)
         print(
             f"redis capture_redis_auth=F OK (partial): "
+            f"acl_user={acl_rows[0].get('acl_user')!r} "
+            f"client_name={name_rows[0].get('client_name')!r} "
             f"db_index={select_rows[0].get('db_index')!r} "
             f"error_code={error_rows[0].get('error_code')!r}; auth_value gating blocked"
         )
