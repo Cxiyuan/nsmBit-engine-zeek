@@ -312,27 +312,48 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
             print(f"blocked: {msg}", file=sys.stderr)
             blocked.append("PostgreSQL: " + msg)
         else:
-            pg = pg_rows[0]
-            missing = [f for f in ("user", "database", "tls", "auth_method", "auth_success",
-                                    "error_code", "query_duration") if f not in pg]
-            if missing:
-                return fail(f"postgresql.log row missing required fields {missing}; got {pg}")
+            # Connection 40601: startup/auth/simple queries. Connection 40603:
+            # SSLRequest, so tls=true is observable on its row.
+            auth_rows = [r for r in pg_rows if r.get("id.orig_p") == 40601]
+            ssl_rows = [r for r in pg_rows if r.get("id.orig_p") == 40603
+                        or r.get("tls") is True]
+            if not auth_rows:
+                print("diagnostic postgresql rows:", file=sys.stderr)
+                for row in pg_rows:
+                    print(f"  {row}", file=sys.stderr)
+                return fail("postgresql.log: no row for the auth/query connection")
+            pg = auth_rows[0]
+            for field in ("user", "database", "auth_method", "auth_success",
+                          "error_code", "query_duration"):
+                if field not in pg:
+                    return fail(f"postgresql.log auth/query row missing field {field!r}; got {pg}")
             if pg.get("user") != "user":
                 return fail(f"postgresql.log user expected 'user', got {pg.get('user')!r}")
             if pg.get("database") != "db":
                 return fail(f"postgresql.log database expected 'db', got {pg.get('database')!r}")
-            if pg.get("tls") is not True:
-                return fail(f"postgresql.log tls expected true (SSLRequest observed), got {pg.get('tls')!r}")
             if not str(pg.get("auth_method", "")):
                 return fail(f"postgresql.log auth_method expected non-empty, got {pg.get('auth_method')!r}")
-            if pg.get("auth_success") not in (True, False):
-                return fail(f"postgresql.log auth_success expected bool, got {pg.get('auth_success')!r}")
+            if pg.get("auth_success") is not True:
+                return fail(f"postgresql.log auth_success expected true, got {pg.get('auth_success')!r}")
+            if pg.get("error_code") != "42601":
+                return fail(f"postgresql.log error_code expected '42601', got {pg.get('error_code')!r}")
             if pg.get("query_duration") is None:
-                return fail(f"postgresql.log query_duration expected non-empty for SimpleQuery->ReadyForQuery, "
-                            f"got {pg.get('query_duration')!r}")
+                return fail(f"postgresql.log query_duration expected non-empty for "
+                            f"SimpleQuery->ReadyForQuery, got {pg.get('query_duration')!r}")
+            if not ssl_rows:
+                msg = ("postgresql.log: no row with tls=true (SSLRequest); PostgreSQL tls field "
+                       "unverified (未测/实现缺口)")
+                print(f"blocked: {msg}", file=sys.stderr)
+                blocked.append("PostgreSQL: " + msg)
+                tls_value = "blocked"
+            else:
+                if ssl_rows[0].get("tls") is not True:
+                    return fail(f"postgresql.log SSL row tls expected true, "
+                                f"got {ssl_rows[0].get('tls')!r}")
+                tls_value = ssl_rows[0].get("tls")
             print(
                 f"postgresql OK: user={pg.get('user')!r} database={pg.get('database')!r} "
-                f"tls={pg.get('tls')!r} auth_method={pg.get('auth_method')!r} "
+                f"tls={tls_value!r} auth_method={pg.get('auth_method')!r} "
                 f"auth_success={pg.get('auth_success')!r} error_code={pg.get('error_code')!r} "
                 f"query_duration={pg.get('query_duration')!r}"
             )

@@ -263,70 +263,82 @@ def redis_frames() -> list[bytes]:
 # 4-byte big-endian body length (prefix itself is not included).
 # ---------------------------------------------------------------------------
 
-def pg_len(n: int) -> bytes:
-    return struct.pack("!I", n)
+def pg_typed(type_byte: bytes, payload: bytes) -> bytes:
+    """PostgreSQL typed message: type byte + int32 length (includes itself) + body."""
+    return type_byte + struct.pack("!I", len(payload) + 4) + payload
 
 
-def pg_int32(n: int) -> bytes:
-    return struct.pack("!I", n)
+def pg_startup_message(user: str = "user", database: str = "db") -> bytes:
+    # StartupMessage has no type byte: int32 length (includes itself) + int32
+    # protocol version + null-terminated parameter name/value pairs + terminator.
+    params = (b"user\x00" + user.encode() + b"\x00"
+              + b"database\x00" + database.encode() + b"\x00\x00")
+    body = struct.pack("!I", 196608) + params
+    return struct.pack("!I", len(body) + 4) + body
 
 
-def pg_int64(n: int) -> bytes:
-    return struct.pack("!q", n)
+def pg_auth_cleartext() -> bytes:
+    return pg_typed(b"R", struct.pack("!I", 3))
 
 
-def pg_startup(protocol: int = 196608, min_params: int = 0, max_params: int = 0,
-               system_id: int = 1, session_id: int = 2) -> bytes:
-    body = (b"z" + pg_int32(protocol) + pg_int32(min_params) + pg_int32(max_params)
-            + pg_int64(system_id) + pg_int64(session_id))
-    return b"z" + pg_len(len(body)) + body
+def pg_auth_ok() -> bytes:
+    return pg_typed(b"R", struct.pack("!I", 0))
 
 
-def pg_auth_clear(user: str = "user", database: str = "db", password: str = "password") -> bytes:
-    parts = []
-    if user:
-        parts.append(pg_int32(len(user)) + user.encode())
-        parts.append(pg_len(1 + len(user) + 1) + b"\n" + user.encode() + b"\n")
-    if database:
-        parts.append(pg_int32(len(database)) + database.encode())
-        parts.append(pg_len(1 + len(database) + 1) + b"\n" + database.encode() + b"\n")
-    if password:
-        parts.append(pg_int32(len(password)) + password.encode())
-        parts.append(pg_len(1 + len(password) + 1) + b"\n" + password.encode() + b"\n")
-    body = b"p" + b"".join(parts)
-    return b"p" + pg_len(len(body)) + body
+def pg_password(password: str = "password") -> bytes:
+    return pg_typed(b"p", password.encode() + b"\x00")
 
 
 def pg_ssl_request() -> bytes:
+    # SSLRequest: int32 length 8 + int32 code 80877103, no type byte.
+    return struct.pack("!I", 8) + struct.pack("!I", 80877103)
+
+
+def pg_ssl_reply() -> bytes:
     return b"S"
 
 
 def pg_simple_query(query: str = "SELECT 1") -> bytes:
-    body = b"Q" + query.encode()
-    return b"Q" + pg_len(len(body)) + body
+    return pg_typed(b"Q", query.encode() + b"\x00")
 
 
-def pg_error_response(sqstate: str = "28P01") -> bytes:
-    field = b"C" + struct.pack("!H", len(sqstate)) + sqstate.encode()
-    body = b"E" + pg_int32(1) + field
-    return b"E" + pg_len(len(body)) + body
+def pg_command_complete(tag: str = "SELECT 1") -> bytes:
+    return pg_typed(b"C", tag.encode() + b"\x00")
 
 
-def pg_ready_for_query(transaction_status: str = "0") -> bytes:
-    body = b"Z" + transaction_status.encode()
-    return b"Z" + pg_len(len(body)) + body
+def pg_ready_for_query(status: str = "I") -> bytes:
+    return pg_typed(b"Z", status.encode())
+
+
+def pg_error_response(sqstate: str = "42601", message: str = "syntax error") -> bytes:
+    fields = (b"C" + sqstate.encode() + b"\x00"
+              + b"M" + message.encode() + b"\x00"
+              + b"\x00")
+    return pg_typed(b"E", fields)
 
 
 def postgresql_frames() -> list[bytes]:
-    segments = [
-        (FLAG_PSH | FLAG_ACK, pg_startup()),
-        (FLAG_PSH | FLAG_ACK, pg_ssl_request()),
-        (FLAG_PSH | FLAG_ACK, pg_auth_clear("user", "db", "password")),
-        (FLAG_PSH | FLAG_ACK, pg_simple_query("SELECT 1")),
-        (FLAG_PSH | FLAG_ACK, pg_error_response("28P01")),
-        (FLAG_PSH | FLAG_ACK, pg_ready_for_query("0")),
+    # Connection A (40601): startup + cleartext auth + simple queries.
+    exchanges = [
+        (True, FLAG_PSH | FLAG_ACK, pg_startup_message("user", "db")),
+        (False, FLAG_PSH | FLAG_ACK, pg_auth_cleartext()),
+        (True, FLAG_PSH | FLAG_ACK, pg_password("password")),
+        (False, FLAG_PSH | FLAG_ACK, pg_auth_ok()),
+        (True, FLAG_PSH | FLAG_ACK, pg_simple_query("SELECT 1")),
+        (False, FLAG_PSH | FLAG_ACK, pg_command_complete("SELECT 1")),
+        (False, FLAG_PSH | FLAG_ACK, pg_ready_for_query("I")),
+        (True, FLAG_PSH | FLAG_ACK, pg_simple_query("SELECT broken")),
+        (False, FLAG_PSH | FLAG_ACK, pg_error_response("42601", "syntax error")),
+        (False, FLAG_PSH | FLAG_ACK, pg_ready_for_query("I")),
     ]
-    return write_segments(40601, 1000, 5000, segments, server_port=5432)
+    frames = session_frames(40601, 1000, 5000, exchanges, server_port=5432)
+    # Connection B (40603): SSLRequest + 'S' so tls=true is observable.
+    ssl_exchanges = [
+        (True, FLAG_PSH | FLAG_ACK, pg_ssl_request()),
+        (False, FLAG_PSH | FLAG_ACK, pg_ssl_reply()),
+    ]
+    frames += session_frames(40603, 1000, 5000, ssl_exchanges, server_port=5432)
+    return frames
 
 
 # ---------------------------------------------------------------------------
