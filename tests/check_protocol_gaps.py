@@ -160,25 +160,59 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
         print("blocked: redis.log has no session rows; Redis field coverage unverified "
               "(未测/实现缺口)", file=sys.stderr)
         return fail("phase4 Redis is required for this gate but redis.log has no rows")
-    redis = redis_rows[0]
-    missing = [f for f in ("acl_user", "client_name", "db_index", "error_code",
-                            "auth_value") if f not in redis]
-    if missing:
-        return fail(f"redis.log row missing required fields {missing}; got {redis}")
-    if redis.get("acl_user") != "raw":
-        return fail(f"redis.log acl_user expected 'raw', got {redis.get('acl_user')!r}")
-    if redis.get("client_name") != "dbadmin":
-        return fail(f"redis.log client_name expected 'dbadmin', got {redis.get('client_name')!r}")
-    if redis.get("db_index") != "0":
-        return fail(f"redis.log db_index expected '0', got {redis.get('db_index')!r}")
-    if redis.get("auth_value") != "password":
-        return fail(f"redis.log auth_value expected 'password', got {redis.get('auth_value')!r}")
-    if redis.get("error_code") != "ERR":
-        return fail(f"redis.log error_code expected 'ERR' (first token), got {redis.get('error_code')!r}")
+
+    def redis_cmd_rows(name: str):
+        return [r for r in redis_rows if r.get("cmd.name") == name]
+
+    auth_rows = redis_cmd_rows("auth")
+    client_rows = redis_cmd_rows("client")
+    select_rows = redis_cmd_rows("select")
+    error_rows = [r for r in redis_rows if "error_code" in r]
+    if not auth_rows:
+        print("diagnostic redis rows:", file=sys.stderr)
+        for row in redis_rows:
+            print(f"  {row}", file=sys.stderr)
+        return fail("redis.log: no AUTH row")
+    if not client_rows:
+        print("diagnostic redis rows:", file=sys.stderr)
+        for row in redis_rows:
+            print(f"  {row}", file=sys.stderr)
+        return fail("redis.log: no CLIENT row")
+    if not select_rows:
+        print("diagnostic redis rows:", file=sys.stderr)
+        for row in redis_rows:
+            print(f"  {row}", file=sys.stderr)
+        return fail("redis.log: no SELECT row")
+
+    auth = auth_rows[0]
+    if auth.get("acl_user") != "raw":
+        return fail(f"redis.log AUTH acl_user expected 'raw', got {auth.get('acl_user')!r}")
+    if auth.get("auth_value") != "password":
+        return fail(f"redis.log AUTH auth_value expected 'password', got {auth.get('auth_value')!r}")
+    if "db_index" in auth and auth.get("db_index") is not None:
+        return fail(f"redis.log AUTH db_index expected absent before SELECT, got {auth.get('db_index')!r}")
+
+    client = client_rows[0]
+    if client.get("client_name") != "dbadmin":
+        return fail(f"redis.log CLIENT client_name expected 'dbadmin', got {client.get('client_name')!r}")
+
+    select = select_rows[0]
+    if select.get("db_index") != "0":
+        return fail(f"redis.log SELECT db_index expected '0', got {select.get('db_index')!r}")
+
+    if not error_rows:
+        print("diagnostic redis rows:", file=sys.stderr)
+        for row in redis_rows:
+            print(f"  {row}", file=sys.stderr)
+        return fail("redis.log: no Redis error row (error_code missing)")
+    if error_rows[0].get("error_code") != "ERR":
+        return fail(f"redis.log error_code expected 'ERR' (first token), "
+                    f"got {error_rows[0].get('error_code')!r}")
+
     print(
-        f"redis OK: acl_user={redis.get('acl_user')!r} client_name={redis.get('client_name')!r} "
-        f"db_index={redis.get('db_index')!r} error_code={redis.get('error_code')!r} "
-        f"auth_value={redis.get('auth_value')!r}"
+        f"redis OK: acl_user={auth.get('acl_user')!r} auth_value={auth.get('auth_value')!r} "
+        f"client_name={client.get('client_name')!r} db_index={select.get('db_index')!r} "
+        f"error_code={error_rows[0].get('error_code')!r}"
     )
 
     # ---- MySQL (blocked if analyzer produced no row) ------------------------------
@@ -376,19 +410,45 @@ def assert_redis_auth_off(conn_path: str) -> int:
     redis_rows = [r for n, r in redis_records if n > 1]
     if not redis_rows:
         return fail("redis.log (capture_redis_auth=F) has no session rows")
-    redis = redis_rows[0]
-    missing = [f for f in ("acl_user", "client_name", "db_index", "error_code")
-               if f not in redis]
-    if missing:
-        return fail(f"redis.log (capture_redis_auth=F) missing fields {missing}; got {redis}")
-    if redis.get("auth_value") is not None:
+
+    def rows_for(name: str):
+        return [r for r in redis_rows if r.get("cmd.name") == name]
+
+    auth_rows = rows_for("auth")
+    client_rows = rows_for("client")
+    select_rows = rows_for("select")
+    error_rows = [r for r in redis_rows if "error_code" in r]
+    if not auth_rows:
+        return fail("redis.log (capture_redis_auth=F): no AUTH row")
+    if not client_rows:
+        return fail("redis.log (capture_redis_auth=F): no CLIENT row")
+    if not select_rows:
+        return fail("redis.log (capture_redis_auth=F): no SELECT row")
+    if not error_rows:
+        return fail("redis.log (capture_redis_auth=F): no error row")
+
+    if auth_rows[0].get("acl_user") != "raw":
+        return fail(f"redis.log (capture_redis_auth=F) AUTH acl_user expected 'raw', "
+                    f"got {auth_rows[0].get('acl_user')!r}")
+    if client_rows[0].get("client_name") != "dbadmin":
+        return fail(f"redis.log (capture_redis_auth=F) CLIENT client_name expected 'dbadmin', "
+                    f"got {client_rows[0].get('client_name')!r}")
+    if select_rows[0].get("db_index") != "0":
+        return fail(f"redis.log (capture_redis_auth=F) SELECT db_index expected '0', "
+                    f"got {select_rows[0].get('db_index')!r}")
+    if error_rows[0].get("error_code") != "ERR":
+        return fail(f"redis.log (capture_redis_auth=F) error_code expected 'ERR', "
+                    f"got {error_rows[0].get('error_code')!r}")
+    if "auth_value" in auth_rows[0]:
         return fail(
-            f"redis.log capture_redis_auth=F auth_value must be absent, got {redis.get('auth_value')!r}"
+            f"redis.log capture_redis_auth=F auth_value must be absent, "
+            f"got {auth_rows[0].get('auth_value')!r}"
         )
     print(
-        f"redis capture_redis_auth=F OK: acl_user={redis.get('acl_user')!r} "
-        f"client_name={redis.get('client_name')!r} db_index={redis.get('db_index')!r} "
-        f"error_code={redis.get('error_code')!r} auth_value absent"
+        f"redis capture_redis_auth=F OK: acl_user={auth_rows[0].get('acl_user')!r} "
+        f"client_name={client_rows[0].get('client_name')!r} "
+        f"db_index={select_rows[0].get('db_index')!r} "
+        f"error_code={error_rows[0].get('error_code')!r} auth_value absent"
     )
     return 0
 
