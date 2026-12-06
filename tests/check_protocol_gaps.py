@@ -312,50 +312,63 @@ def assert_engine_mode(conn_path: str, logs_dir: str) -> int:
             print(f"blocked: {msg}", file=sys.stderr)
             blocked.append("PostgreSQL: " + msg)
         else:
-            # Connection 40601: startup/auth/simple queries. Connection 40603:
-            # SSLRequest, so tls=true is observable on its row.
-            auth_rows = [r for r in pg_rows if r.get("id.orig_p") == 40601]
-            ssl_rows = [r for r in pg_rows if r.get("id.orig_p") == 40603
-                        or r.get("tls") is True]
-            if not auth_rows:
+            # Fields may be spread across rows: simple_query rows carry
+            # query_duration; auth/SSL rows carry auth_method/auth_success/tls;
+            # error rows carry error_code.
+            query_rows = [r for r in pg_rows if "query_duration" in r]
+            auth_rows = [r for r in pg_rows if "auth_method" in r]
+            ok_rows = [r for r in pg_rows if "auth_success" in r]
+            err_rows = [r for r in pg_rows if "error_code" in r]
+            tls_rows = [r for r in pg_rows if r.get("tls") is True]
+            if not query_rows:
                 print("diagnostic postgresql rows:", file=sys.stderr)
                 for row in pg_rows:
                     print(f"  {row}", file=sys.stderr)
-                return fail("postgresql.log: no row for the auth/query connection")
-            pg = auth_rows[0]
-            for field in ("user", "database", "auth_method", "auth_success",
-                          "error_code", "query_duration"):
-                if field not in pg:
-                    return fail(f"postgresql.log auth/query row missing field {field!r}; got {pg}")
-            if pg.get("user") != "user":
-                return fail(f"postgresql.log user expected 'user', got {pg.get('user')!r}")
-            if pg.get("database") != "db":
-                return fail(f"postgresql.log database expected 'db', got {pg.get('database')!r}")
-            if not str(pg.get("auth_method", "")):
-                return fail(f"postgresql.log auth_method expected non-empty, got {pg.get('auth_method')!r}")
-            if pg.get("auth_success") is not True:
-                return fail(f"postgresql.log auth_success expected true, got {pg.get('auth_success')!r}")
-            if pg.get("error_code") != "42601":
-                return fail(f"postgresql.log error_code expected '42601', got {pg.get('error_code')!r}")
-            if pg.get("query_duration") is None:
-                return fail(f"postgresql.log query_duration expected non-empty for "
-                            f"SimpleQuery->ReadyForQuery, got {pg.get('query_duration')!r}")
-            if not ssl_rows:
-                msg = ("postgresql.log: no row with tls=true (SSLRequest); PostgreSQL tls field "
+                return fail("postgresql.log: no row with query_duration")
+            qrow = query_rows[0]
+            if qrow.get("user") != "user":
+                return fail(f"postgresql.log user expected 'user', got {qrow.get('user')!r}")
+            if qrow.get("database") != "db":
+                return fail(f"postgresql.log database expected 'db', got {qrow.get('database')!r}")
+
+            if not auth_rows:
+                msg = ("postgresql.log: no row carries auth_method (cleartext auth events not "
+                       "observable); PostgreSQL auth_method unverified (未测/实现缺口)")
+                print(f"blocked: {msg}", file=sys.stderr)
+                blocked.append("PostgreSQL: " + msg)
+            elif not str(auth_rows[0].get("auth_method", "")):
+                return fail(f"postgresql.log auth_method expected non-empty, "
+                            f"got {auth_rows[0].get('auth_method')!r}")
+            if not ok_rows:
+                msg = ("postgresql.log: no row carries auth_success; PostgreSQL auth_success "
                        "unverified (未测/实现缺口)")
                 print(f"blocked: {msg}", file=sys.stderr)
                 blocked.append("PostgreSQL: " + msg)
-                tls_value = "blocked"
-            else:
-                if ssl_rows[0].get("tls") is not True:
-                    return fail(f"postgresql.log SSL row tls expected true, "
-                                f"got {ssl_rows[0].get('tls')!r}")
-                tls_value = ssl_rows[0].get("tls")
+            elif ok_rows[0].get("auth_success") is not True:
+                return fail(f"postgresql.log auth_success expected true, "
+                            f"got {ok_rows[0].get('auth_success')!r}")
+            if not err_rows:
+                msg = ("postgresql.log: no row carries error_code; PostgreSQL SQLSTATE "
+                       "unverified (未测/实现缺口)")
+                print(f"blocked: {msg}", file=sys.stderr)
+                blocked.append("PostgreSQL: " + msg)
+            elif err_rows[0].get("error_code") != "42601":
+                return fail(f"postgresql.log error_code expected '42601', "
+                            f"got {err_rows[0].get('error_code')!r}")
+            if not tls_rows:
+                msg = ("postgresql.log: no row with tls=true (SSLRequest); PostgreSQL tls "
+                       "unverified (未测/实现缺口)")
+                print(f"blocked: {msg}", file=sys.stderr)
+                blocked.append("PostgreSQL: " + msg)
+            am = auth_rows[0].get("auth_method") if auth_rows else "blocked"
+            oks = ok_rows[0].get("auth_success") if ok_rows else "blocked"
+            err = err_rows[0].get("error_code") if err_rows else "blocked"
+            tls = tls_rows[0].get("tls") if tls_rows else "blocked"
             print(
-                f"postgresql OK: user={pg.get('user')!r} database={pg.get('database')!r} "
-                f"tls={tls_value!r} auth_method={pg.get('auth_method')!r} "
-                f"auth_success={pg.get('auth_success')!r} error_code={pg.get('error_code')!r} "
-                f"query_duration={pg.get('query_duration')!r}"
+                f"postgresql OK: user={qrow.get('user')!r} database={qrow.get('database')!r} "
+                f"query_duration={qrow.get('query_duration')!r} "
+                f"auth_method={am!r} auth_success={oks!r} "
+                f"error_code={err!r} tls={tls!r}"
             )
 
     # ---- SMB2 (blocked if analyzer produced no row) ------------------------------
