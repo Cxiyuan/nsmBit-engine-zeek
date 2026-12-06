@@ -662,6 +662,13 @@ printf 'phase4 conn.log redis connection record:\n'
 awk '/"id.orig_p":40600/' "$phase4_out/conn.log"
 printf 'phase4 logs directory:\n'
 ls -la "$phase4_out"
+printf 'phase4 ntlm.log:\n'
+if [ -f "$phase4_out/ntlm.log" ]; then cat "$phase4_out/ntlm.log"; else printf '(not created)\n'; fi
+printf 'phase4 stock SMB2 events / share_types:\n'
+docker run --rm --entrypoint sh "$IMAGE_REF" -c \
+    "grep -rn 'smb2_tree_connect_response\|ntlm_authenticate\|share_types' \
+     /usr/local/zeek/share/zeek/base/protocols/smb \
+     /usr/local/zeek/share/zeek/policy/protocols/smb 2>/dev/null | head -40"
 printf 'phase4 redis analyzer scripts:\n'
 awk 'tolower($0) ~ /redis/' "$phase4_out/loaded_scripts.log"
 if ! python3 tests/check_protocol_gaps.py --vlan "$phase4_out/conn.log"; then
