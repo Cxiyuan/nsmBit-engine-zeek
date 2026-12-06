@@ -658,6 +658,12 @@ assert_json_log "$phase4_out/conn.log"
 # pcap so the missing tagged connection can be inspected instead of silently
 # passed. This only inspects the test fixture, never the application.
 python3 tests/_phase4_diag.py "$REPO_ROOT/tests/fixtures/protocol-gaps.pcap"
+printf 'phase4 conn.log redis connection record:\n'
+awk '/"id.orig_p":40600/' "$phase4_out/conn.log"
+printf 'phase4 logs directory:\n'
+ls -la "$phase4_out"
+printf 'phase4 redis analyzer scripts:\n'
+awk 'tolower($0) ~ /redis/' "$phase4_out/loaded_scripts.log"
 if ! python3 tests/check_protocol_gaps.py --vlan "$phase4_out/conn.log"; then
     fail "Phase 4 conn.log VLAN/inner_vlan assertions failed"
 fi
