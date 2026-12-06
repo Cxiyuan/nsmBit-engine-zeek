@@ -1092,6 +1092,32 @@ const capture_redis_auth: bool = T &redef;
 # the top: policy/protocols/smb/log-cmds.zeek (smb_cmd.log with SMB::CmdInfo)
 # and policy/protocols/conn/vlan-logging.zeek (Conn::Info vlan/inner_vlan).
 # No custom fields are invented for those.
+#
+# SMB2 fills SMB::State.current_tree$path/share_type but does not copy them to
+# SMB::CmdInfo$tree/$tree_service (only the stock SMB1 TREE_CONNECT handlers
+# do). NTLM Type3 sets c$ntlm$username but no SMB script copies it to
+# CmdInfo$username. Copy both here, additively and only when present.
+# SMB2 has no subcommand concept: sub_command remains SMB1-only (set by the
+# stock SMB1 TRANS2/TRANS handlers); SMB2 sub_command is not applicable.
+event smb2_tree_connect_request(c: connection, hdr: SMB2::Header, path: string) &priority=0
+    {
+    if ( c?$smb_state && c$smb_state?$current_cmd )
+        c$smb_state$current_cmd$tree = path;
+    }
+
+event smb2_tree_connect_response(c: connection, hdr: SMB2::Header,
+                                 response: SMB2::TreeConnectResponse) &priority=0
+    {
+    if ( c?$smb_state && c$smb_state?$current_cmd )
+        c$smb_state$current_cmd$tree_service =
+            SMB2::share_types[response$share_type];
+    }
+
+event ntlm_authenticate(c: connection, request: NTLM::Authenticate) &priority=-5
+    {
+    if ( c?$smb_state && c$smb_state?$current_cmd && request?$user_name )
+        c$smb_state$current_cmd$username = request$user_name;
+    }
 
 # --- MySQL ------------------------------------------------------------------
 type NsmbitMySQLSession: record {
