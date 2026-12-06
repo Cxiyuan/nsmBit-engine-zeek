@@ -113,50 +113,63 @@ def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, fl
     return ethernet_header + ip_header + tcp_header + payload
 
 
-def client_frame(client_port, seq, ack, flags, payload, vlan_id=0, vlan_pvid=0):
+def client_frame(client_port, seq, ack, flags, payload, vlan_id=0, vlan_pvid=0,
+                 server_port=80):
     return tcp_frame(
-        CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, 80,
+        CLIENT_MAC, SERVER_MAC, CLIENT_IP, SERVER_IP, client_port, server_port,
         seq, ack, flags, payload, vlan_id, vlan_pvid,
     )
 
 
-def server_frame(client_port, seq, ack, flags, payload, vlan_id=0, vlan_pvid=0):
+def server_frame(client_port, seq, ack, flags, payload, vlan_id=0, vlan_pvid=0,
+                 server_port=80):
     return tcp_frame(
-        SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, 80, client_port,
+        SERVER_MAC, CLIENT_MAC, SERVER_IP, CLIENT_IP, server_port, client_port,
         seq, ack, flags, payload, vlan_id, vlan_pvid,
     )
 
 
-def handshake_frames(client_port, client_isn, server_isn, vlan_id=0, vlan_pvid=0):
+def handshake_frames(client_port, client_isn, server_isn, vlan_id=0, vlan_pvid=0,
+                     server_port=80):
     return [
-        client_frame(client_port, client_isn, 0, FLAG_SYN, b"", vlan_id, vlan_pvid),
-        server_frame(client_port, server_isn, client_isn + 1, FLAG_SYN | FLAG_ACK, b"", vlan_id, vlan_pvid),
-        client_frame(client_port, client_isn + 1, server_isn + 1, FLAG_ACK, b"", vlan_id, vlan_pvid),
+        client_frame(client_port, client_isn, 0, FLAG_SYN, b"", vlan_id, vlan_pvid, server_port),
+        server_frame(client_port, server_isn, client_isn + 1, FLAG_SYN | FLAG_ACK, b"",
+                     vlan_id, vlan_pvid, server_port),
+        client_frame(client_port, client_isn + 1, server_isn + 1, FLAG_ACK, b"",
+                     vlan_id, vlan_pvid, server_port),
     ]
 
 
-def teardown_frames(client_port, client_seq, server_seq, vlan_id=0, vlan_pvid=0):
+def teardown_frames(client_port, client_seq, server_seq, vlan_id=0, vlan_pvid=0,
+                    server_port=80):
     return [
-        client_frame(client_port, client_seq, server_seq, FLAG_FIN | FLAG_ACK, b"", vlan_id, vlan_pvid),
-        server_frame(client_port, server_seq, client_seq + 1, FLAG_ACK, b"", vlan_id, vlan_pvid),
-        server_frame(client_port, server_seq, client_seq + 1, FLAG_FIN | FLAG_ACK, b"", vlan_id, vlan_pvid),
-        client_frame(client_port, client_seq + 1, server_seq + 1, FLAG_ACK, b"", vlan_id, vlan_pvid),
+        client_frame(client_port, client_seq, server_seq, FLAG_FIN | FLAG_ACK, b"",
+                     vlan_id, vlan_pvid, server_port),
+        server_frame(client_port, server_seq, client_seq + 1, FLAG_ACK, b"",
+                     vlan_id, vlan_pvid, server_port),
+        server_frame(client_port, server_seq, client_seq + 1, FLAG_FIN | FLAG_ACK, b"",
+                     vlan_id, vlan_pvid, server_port),
+        client_frame(client_port, client_seq + 1, server_seq + 1, FLAG_ACK, b"",
+                     vlan_id, vlan_pvid, server_port),
     ]
 
 
-def write_segments(client_port, client_isn, server_isn, segments, vlan_id=0, vlan_pvid=0):
+def write_segments(client_port, client_isn, server_isn, segments, vlan_id=0, vlan_pvid=0,
+                   server_port=80):
     """segments: list of (flags, payload); returns the list of TCP frames."""
-    frames = handshake_frames(client_port, client_isn, server_isn, vlan_id, vlan_pvid)
+    frames = handshake_frames(client_port, client_isn, server_isn, vlan_id, vlan_pvid,
+                              server_port)
     client_seq = client_isn + 1
     server_seq = server_isn + 1
     for flags, payload in segments:
         frames.append(client_frame(client_port, client_seq, server_seq, flags, payload,
-                                   vlan_id, vlan_pvid))
+                                   vlan_id, vlan_pvid, server_port))
         client_seq += len(payload)
         frames.append(server_frame(client_port, server_seq, client_seq, FLAG_ACK, b"",
-                                    vlan_id, vlan_pvid))
+                                    vlan_id, vlan_pvid, server_port))
         server_seq += len(payload)
-    frames += teardown_frames(client_port, client_seq, server_seq, vlan_id, vlan_pvid)
+    frames += teardown_frames(client_port, client_seq, server_seq, vlan_id, vlan_pvid,
+                              server_port)
     return frames
 
 
@@ -208,7 +221,7 @@ def redis_frames() -> list[bytes]:
         (FLAG_PSH | FLAG_ACK, resp_array(b"SET", b"key", b"val")),
         (FLAG_PSH | FLAG_ACK, resp_error(b"ERR WRONGTYPE\r\n")),
     ]
-    frames = write_segments(40600, 1000, 5000, segments)
+    frames = write_segments(40600, 1000, 5000, segments, server_port=6379)
     return frames
 
 
@@ -280,7 +293,7 @@ def postgresql_frames() -> list[bytes]:
         (FLAG_PSH | FLAG_ACK, pg_error_response("28P01")),
         (FLAG_PSH | FLAG_ACK, pg_ready_for_query("0")),
     ]
-    return write_segments(40601, 1000, 5000, segments)
+    return write_segments(40601, 1000, 5000, segments, server_port=5432)
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +390,7 @@ def mysql_frames(user: str = "user", password: str = "password", database: str =
         (FLAG_PSH | FLAG_ACK, mysql_command(2, database.encode() + b"\x00")),
         (FLAG_PSH | FLAG_ACK, mysql_command(3, b"SELECT 1")),
     ]
-    return write_segments(40602, 1000, 5000, segments)
+    return write_segments(40602, 1000, 5000, segments, server_port=3306)
 
 
 def vlan_frames() -> tuple[list[bytes], list[bytes]]:
@@ -407,7 +420,8 @@ def generate_all(out_dir: str) -> dict[str, int]:
 
 def smb2_logon_frames() -> list[bytes]:
     segment = smb2_logon("user", "password")
-    frames = write_segments(40502, 1000, 5000, [(FLAG_PSH | FLAG_ACK, segment)])
+    frames = write_segments(40502, 1000, 5000, [(FLAG_PSH | FLAG_ACK, segment)],
+                            server_port=445)
     return frames
 
 
