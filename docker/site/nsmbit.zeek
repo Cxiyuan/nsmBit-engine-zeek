@@ -1235,6 +1235,10 @@ event mysql_result_row(c: connection, row: string_vec) &priority=0
 redef record PostgreSQL::State += {
     auth_pending: bool &default=F;
     query_start: time &optional;
+    # Authentication context persists across records so every postgresql.log
+    # row for this connection can carry auth_method/auth_success.
+    auth_method: string &optional;
+    auth_success: bool &optional;
 };
 
 redef record PostgreSQL::Info += {
@@ -1250,19 +1254,37 @@ redef record PostgreSQL::Info += {
     query_duration: interval &log &optional;
 };
 
+# Copy persisted authentication context onto the current postgresql record.
+# Stock emit_log() deletes c$postgresql after each row, so auth fields set on
+# the startup/auth row would otherwise be lost for subsequent query rows.
+function copy_pg_auth(c: connection)
+    {
+    if ( ! c?$postgresql || ! c?$postgresql_state )
+        return;
+    if ( c$postgresql_state?$auth_method )
+        c$postgresql$auth_method = c$postgresql_state$auth_method;
+    if ( c$postgresql_state?$auth_success )
+        c$postgresql$auth_success = c$postgresql_state$auth_success;
+    }
+
 event PostgreSQL::ssl_reply(c: connection, b: string) &priority=5
     {
     # ssl_request (stock, priority 0) creates c$postgresql first. If it is not
     # present, skip rather than fabricate a record.
     if ( c?$postgresql )
+        {
         c$postgresql$tls = (b == "S");
+        copy_pg_auth(c);
+        }
     }
 
 event PostgreSQL::authentication_request(c: connection, identifier: count, data: string) &priority=-1
     {
     if ( ! c?$postgresql || ! c?$postgresql_state )
         return;
-    c$postgresql$auth_method = PostgreSQL::auth_ids[identifier];
+    local method = PostgreSQL::auth_ids[identifier];
+    c$postgresql$auth_method = method;
+    c$postgresql_state$auth_method = method;
     c$postgresql_state$auth_pending = T;
     }
 
@@ -1271,6 +1293,7 @@ event PostgreSQL::authentication_ok(c: connection) &priority=-1
     if ( ! c?$postgresql || ! c?$postgresql_state )
         return;
     c$postgresql$auth_success = T;
+    c$postgresql_state$auth_success = T;
     c$postgresql_state$auth_pending = F;
     }
 
@@ -1284,9 +1307,11 @@ event PostgreSQL::error_response(c: connection) &priority=5
     {
     if ( ! c?$postgresql || ! c?$postgresql_state )
         return;
+    copy_pg_auth(c);
     if ( c$postgresql_state$auth_pending )
         {
         c$postgresql$auth_success = F;
+        c$postgresql_state$auth_success = F;
         c$postgresql_state$auth_pending = F;
         }
     }
@@ -1295,10 +1320,13 @@ event PostgreSQL::simple_query(c: connection, query: string) &priority=-5
     {
     if ( c?$postgresql_state )
         c$postgresql_state$query_start = network_time();
+    copy_pg_auth(c);
     }
 
 event PostgreSQL::ready_for_query(c: connection, transaction_status: string) &priority=5
     {
+    if ( c?$postgresql )
+        copy_pg_auth(c);
     if ( c?$postgresql && c?$postgresql_state && c$postgresql_state?$query_start )
         {
         c$postgresql$query_duration = network_time() - c$postgresql_state$query_start;
@@ -1306,11 +1334,19 @@ event PostgreSQL::ready_for_query(c: connection, transaction_status: string) &pr
         }
     }
 
+event PostgreSQL::terminate(c: connection) &priority=5
+    {
+    copy_pg_auth(c);
+    }
+
 # --- Redis ------------------------------------------------------------------
 type NsmbitRedisSession: record {
     acl_user: string &optional;
     client_name: string &optional;
     db_index: string &optional;
+    # AUTH password is remembered for exactly one following command row so it
+    # remains observable when a consumer ignores the first log line.
+    pending_auth_value: string &optional;
 };
 
 redef record connection += {
@@ -1329,9 +1365,11 @@ redef record Redis::Info += {
     tls: bool &log &optional;
     # Redis error code (first token of the error reply, e.g. ERR/WRONGTYPE).
     error_code: string &log &optional;
-    # Raw AUTH password/value, only on the AUTH/HELLO row. User-approved raw;
-    # gated by capture_redis_auth. The Redis analyzer caps event strings at
-    # Redis::max_value_size (250 bytes stock), so longer secrets may truncate.
+    # Raw AUTH password/value. Set on the AUTH/HELLO row and also attached to
+    # the next command row (stock Redis logs HELLO, but some consumers only
+    # process later rows). Gated by capture_redis_auth. The analyzer caps event
+    # strings at Redis::max_value_size (250 bytes stock), so longer secrets may
+    # truncate.
     auth_value: string &log &optional;
 };
 
@@ -1356,6 +1394,13 @@ event Redis::command(c: connection, cmd: Redis::Command) &priority=-5
         c$redis$db_index = session$db_index;
     c$redis$tls = c?$ssl;
 
+    # Attach the AUTH password to exactly one following command row.
+    if ( session?$pending_auth_value )
+        {
+        c$redis$auth_value = session$pending_auth_value;
+        delete session$pending_auth_value;
+        }
+
     if ( |cmd$raw| == 0 )
         return;
 
@@ -1368,12 +1413,18 @@ event Redis::command(c: connection, cmd: Redis::Command) &priority=-5
             session$acl_user = cmd$raw[1];
             c$redis$acl_user = cmd$raw[1];
             if ( capture_redis_auth )
+                {
                 c$redis$auth_value = cmd$raw[2];
+                session$pending_auth_value = cmd$raw[2];
+                }
             }
         else if ( |cmd$raw| == 2 )
             {
             if ( capture_redis_auth )
+                {
                 c$redis$auth_value = cmd$raw[1];
+                session$pending_auth_value = cmd$raw[1];
+                }
             }
         }
     else if ( verb == "hello" )
@@ -1388,7 +1439,10 @@ event Redis::command(c: connection, cmd: Redis::Command) &priority=-5
                 session$acl_user = cmd$raw[i + 1];
                 c$redis$acl_user = cmd$raw[i + 1];
                 if ( capture_redis_auth )
+                    {
                     c$redis$auth_value = cmd$raw[i + 2];
+                    session$pending_auth_value = cmd$raw[i + 2];
+                    }
                 i += 3;
                 }
             else if ( token == "setname" && i + 1 < |cmd$raw| )
