@@ -222,9 +222,15 @@ def build_pcap(path: str, frames) -> int:
 # session fields (acl_user/client_name/db_index) from earlier commands.
 # ---------------------------------------------------------------------------
 
+def resp_bulk(value: bytes) -> bytes:
+    # RESP bulk string: ASCII decimal length, CRLF, value, CRLF.
+    return b"$" + str(len(value)).encode("ascii") + b"\r\n" + value + b"\r\n"
+
+
 def resp_array(*values: bytes) -> bytes:
-    parts = [b"$" + struct.pack("!B", len(value)) + value + b"\r\n" for value in values]
-    return b"*" + struct.pack("!B", len(parts)) + b"".join(parts)
+    # RESP array: ASCII decimal element count, CRLF, then bulk strings.
+    return (b"*" + str(len(values)).encode("ascii") + b"\r\n"
+            + b"".join(resp_bulk(value) for value in values))
 
 
 def resp_error(text: bytes) -> bytes:
