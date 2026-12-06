@@ -72,13 +72,14 @@ def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, fl
     _next_ident += 1
 
     if vlan_id:
-        # Standard 802.1Q Ethernet frame: dst(6) + src(6) + ethertype/type(2)
-        # where the type field value is tci = vlan_id << 12 | pvid. This is
-        # 14 bytes total; Zeek reads the VLAN tag from this field. Using a
-        # non-802.1Q ethertype or adding extra bytes would make Zeek's parser
+        # Standard 802.1Q Ethernet frame header: dst(6) + src(6) + type(2,
+        # 0x8100) + tci(2, = vlan_id << 12 | pvid) = 16 bytes. tci is a
+        # separate 2-byte field; Zeek reads the VLAN tag from it. Using the
+        # wrong length or placing tci in the type field makes Zeek's parser
         # desync and drop the connection without vlan/inner_vlan in conn.log.
         tci = (vlan_id << 12) | vlan_pvid
-        ethernet_header = (dst_mac + src_mac + struct.pack("!H", tci))
+        ethernet_header = (dst_mac + src_mac + struct.pack("!H", 0x8100)
+                           + struct.pack("!H", tci))
     else:
         ethernet_header = dst_mac + src_mac + struct.pack("!H", 0x0800)
 
