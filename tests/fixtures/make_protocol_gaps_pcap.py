@@ -384,18 +384,21 @@ def smb2_negotiate_response(message_id: int = 0) -> bytes:
     return smb2_transport(smb2_header(0, message_id, flags=1) + body)
 
 
-def smb2_session_setup_request(message_id: int = 1, security: bytes = b"") -> bytes:
+def smb2_session_setup_request(message_id: int = 1, security: bytes = b"",
+                               session_id: int = 0) -> bytes:
     offset = 64 + 24 if security else 0
     body = (struct.pack("<H", 25) + bytes([0]) + bytes([1]) + struct.pack("<I", 0)
             + struct.pack("<H", 0) + struct.pack("<H", offset)
             + struct.pack("<H", len(security)) + struct.pack("<Q", 0) + security)
-    return smb2_transport(smb2_header(1, message_id) + body)
+    return smb2_transport(smb2_header(1, message_id, session_id=session_id) + body)
 
 
 def smb2_session_setup_response(message_id: int = 1, session_id: int = 1,
-                                status: int = 0) -> bytes:
+                                status: int = 0, security: bytes = b"") -> bytes:
+    offset = 64 + 8 if security else 0
     body = (struct.pack("<H", 9) + struct.pack("<H", 0)
-            + struct.pack("<H", 0) + struct.pack("<H", 0))
+            + struct.pack("<H", offset) + struct.pack("<H", len(security))
+            + security)
     return smb2_transport(smb2_header(1, message_id, session_id=session_id,
                                       flags=1, status=status) + body)
 
@@ -733,8 +736,10 @@ def smb2_logon_frames() -> list[bytes]:
         # NTLMSSP Type1 -> Type2 challenge -> Type3 authenticate.
         (True, FLAG_PSH | FLAG_ACK, smb2_session_setup_request(1, ntlmssp_type1())),
         (False, FLAG_PSH | FLAG_ACK,
-         smb2_session_setup_response(1, session_id=0, status=more_processing)),
-        (True, FLAG_PSH | FLAG_ACK, smb2_session_setup_request(2, ntlmssp_type3("user"))),
+         smb2_session_setup_response(1, session_id=1, status=more_processing,
+                                     security=ntlmssp_type2())),
+        (True, FLAG_PSH | FLAG_ACK,
+         smb2_session_setup_request(2, ntlmssp_type3("user"), session_id=1)),
         (False, FLAG_PSH | FLAG_ACK, smb2_session_setup_response(2, session_id=1)),
         (True, FLAG_PSH | FLAG_ACK,
          smb2_tree_connect_request(3, path="\\\\192.0.2.20\\share")),
