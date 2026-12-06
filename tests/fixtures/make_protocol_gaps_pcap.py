@@ -72,8 +72,9 @@ def tcp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, fl
     _next_ident += 1
 
     if vlan_id:
-        ethernet_header = (dst_mac + src_mac + struct.pack("!H", 0x8100)
-                           + struct.pack("!HH", vlan_id, vlan_pvid))
+        # Standard Ethernet frame: 0x0800 + 2-byte VLAN ID + 2-byte PVID
+        ethernet_header = dst_mac + src_mac + struct.pack("!H", 0x0800)
+        ethernet_header += struct.pack("!HH", vlan_id, vlan_pvid)
     else:
         ethernet_header = dst_mac + src_mac + struct.pack("!H", 0x0800)
 
