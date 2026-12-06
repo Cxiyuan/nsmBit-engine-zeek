@@ -460,16 +460,45 @@ def assert_smb_mode(logs_dir: str, version_prefix: str) -> int:
     # SESSION_SETUP_ANDX and TREE_CONNECT_ANDX are in the stock
     # deferred_logging_cmds set, so there may be no SESSION_SETUP row; username
     # is asserted on any later command row, not on SESSION_SETUP.
-    sub_rows = [r for r in filtered if str(r.get("sub_command") or "")]
-    if not sub_rows:
-        return fail(f"{smb_path}: no SMB1 row carries a non-empty sub_command; "
-                    f"commands found: {[r.get('command') for r in filtered]!r}")
+    # SMB1 subcommands must be real TRANS2 mappings, not the stock
+    # "unknown-trans-sub-cmd-0" fallback. This trace contains FIND_FIRST2,
+    # QUERY_FS_INFORMATION and QUERY_PATH_INFORMATION on TRANSACTION2 rows.
+    mapped_subcommands = {
+        "FIND_FIRST2",
+        "QUERY_FS_INFORMATION",
+        "QUERY_PATH_INFORMATION",
+    }
+    mapped_sub_rows = [
+        r for r in filtered
+        if r.get("command") == "TRANSACTION2"
+        and r.get("sub_command") in mapped_subcommands
+    ]
+    if not mapped_sub_rows:
+        observed = sorted({(str(r.get("command")), str(r.get("sub_command")))
+                           for r in filtered})
+        return fail(f"{smb_path}: no SMB1 TRANSACTION2 row has a mapped sub_command "
+                    f"in {sorted(mapped_subcommands)}; observed (command, sub_command): "
+                    f"{observed}")
     tree_rows = [r for r in filtered
                  if "192.168.56.101" in str(r.get("tree") or "")]
     if not tree_rows:
         return fail(f"{smb_path}: no SMB1 row has tree containing "
                     f"'192.168.56.101'; trees found: "
                     f"{sorted({str(r.get('tree')) for r in filtered})}")
+    pairs = sorted({(str(r.get("tree")), str(r.get("tree_service")))
+                    for r in filtered})
+    ipc_rows = [r for r in filtered
+                if "IPC$" in str(r.get("tree") or "")
+                and r.get("tree_service") == "IPC"]
+    if not ipc_rows:
+        return fail(f"{smb_path}: no SMB1 row has tree containing 'IPC$' with "
+                    f"tree_service == 'IPC'; (tree, tree_service) pairs: {pairs}")
+    disk_rows = [r for r in filtered
+                 if "MY PICTURES" in str(r.get("tree") or "")
+                 and r.get("tree_service") == "A:"]
+    if not disk_rows:
+        return fail(f"{smb_path}: no SMB1 row has tree containing 'MY PICTURES' with "
+                    f"tree_service == 'A:'; (tree, tree_service) pairs: {pairs}")
     service_rows = [r for r in filtered if str(r.get("tree_service") or "")]
     if not service_rows:
         return fail(f"{smb_path}: no SMB1 row carries a non-empty tree_service; "
@@ -482,10 +511,12 @@ def assert_smb_mode(logs_dir: str, version_prefix: str) -> int:
                     f"{sorted({str(r.get('username')) for r in filtered})}")
     print(
         f"smb1 OK: commands={[r.get('command') for r in filtered]!r} "
-        f"sub_command={sub_rows[0].get('sub_command')!r} "
+        f"sub_command={mapped_sub_rows[0].get('sub_command')!r} "
         f"status={filtered[0].get('status')!r} rtt={filtered[0].get('rtt')!r} "
-        f"tree={tree_rows[0].get('tree')!r} "
-        f"tree_service={service_rows[0].get('tree_service')!r} "
+        f"tree={disk_rows[0].get('tree')!r} "
+        f"tree_service={disk_rows[0].get('tree_service')!r} "
+        f"ipc_tree={ipc_rows[0].get('tree')!r} "
+        f"ipc_service={ipc_rows[0].get('tree_service')!r} "
         f"username={user_rows[0].get('username')!r}"
     )
     return 0
