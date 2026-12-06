@@ -99,25 +99,31 @@ def assert_vlan_mode(conn_path: str) -> int:
     tagged_lineno, tagged = tagged
     control_lineno, control = control
 
-    if "vlan" not in tagged or "inner_vlan" not in tagged:
-        return fail(f"conn {VLAN_TAGGED_ORIG_P} (802.1Q) missing required fields vlan/inner_vlan")
-    if "vlan" not in control or "inner_vlan" not in control:
-        return fail(f"conn {VLAN_CONTROL_ORIG_P} (no VLAN): vlan/inner_vlan must be absent")
+    # Single-tag 802.1Q: vlan is the outer VLAN (VID=15, logged as int 15).
+    # inner_vlan only exists for QinQ; a single tag must NOT emit it.
+    if "vlan" not in tagged:
+        return fail(f"conn {VLAN_TAGGED_ORIG_P} (802.1Q) missing required field 'vlan'")
+    if "inner_vlan" in tagged:
+        return fail(
+            f"conn {VLAN_TAGGED_ORIG_P} (single 802.1Q tag): inner_vlan must be absent, "
+            f"got {tagged.get('inner_vlan')!r}"
+        )
+    if tagged.get("vlan") != 15:
+        return fail(f"conn {VLAN_TAGGED_ORIG_P} vlan expected int 15, got {tagged.get('vlan')!r}")
 
-    tagged_vlan = tagged["vlan"]
-    tagged_inner = tagged["inner_vlan"]
-    control_vlan = control["vlan"]
-    control_inner = control["inner_vlan"]
-
-    if str(tagged_vlan) != "000f":
-        return fail(f"conn {VLAN_TAGGED_ORIG_P} vlan expected 0x000f, got {tagged_vlan!r}")
-    if str(tagged_inner) != "000f":
-        return fail(f"conn {VLAN_TAGGED_ORIG_P} inner_vlan expected 0x000f, got {tagged_inner!r}")
-    if str(control_vlan) != "" or str(control_inner) != "":
-        return fail(f"conn {VLAN_CONTROL_ORIG_P} (no VLAN): vlan/inner_vlan must be absent")
+    # No-VLAN control connection must not emit vlan/inner_vlan at all.
+    if "vlan" in control:
+        return fail(
+            f"conn {VLAN_CONTROL_ORIG_P} (no VLAN): vlan must be absent, got {control.get('vlan')!r}"
+        )
+    if "inner_vlan" in control:
+        return fail(
+            f"conn {VLAN_CONTROL_ORIG_P} (no VLAN): inner_vlan must be absent, "
+            f"got {control.get('inner_vlan')!r}"
+        )
 
     print(
-        f"vlan OK: 40500 vlan={tagged_vlan!r} inner_vlan={tagged_inner!r}, "
+        f"vlan OK: 40500 vlan={tagged.get('vlan')!r} (single tag, no inner_vlan), "
         f"40501 vlan/inner_vlan absent"
     )
     return 0

@@ -24,13 +24,18 @@ def find_vlan_frames(pcap_path: str) -> int:
     print(f"diagnostic pcap: magic=0x{magic:08x} snaplen={snaplen} linktype={linktype}")
     off = 24
     found = 0
-    while off + 14 < len(data):
+    while off + 16 <= len(data):
         ts, usec, origlen, caplen = struct.unpack_from("<IIII", data, off)
-        frame = data[off + 14:off + 14 + min(caplen, origlen)]
-        off += 16
-        if len(frame) >= 16 and frame[12:14].hex() == "8100":
+        frame_start = off + 16
+        frame = data[frame_start:frame_start + min(caplen, origlen)]
+        off = frame_start + min(caplen, origlen)
+        if len(frame) >= 18 and frame[12:14].hex() == "8100":
+            tci = struct.unpack("!H", frame[14:16])[0]
+            inner_ethertype = struct.unpack("!H", frame[16:18])[0]
             print(
-                f"diagnostic VLAN frame offset={off - 16} len={len(frame)} hex={frame.hex()}"
+                f"diagnostic VLAN frame offset={frame_start} len={len(frame)} "
+                f"tpid=0x8100 tci=0x{tci:04x} (vid={tci & 0x0FFF}) "
+                f"inner_ethertype=0x{inner_ethertype:04x} hex={frame.hex()}"
             )
             found += 1
             if found >= 2:
